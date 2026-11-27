@@ -38,7 +38,7 @@ from src.plugins.provider_protocol import (
     StorageSpaceUsage,
     ThumbnailGeneration,
 )
-from src.service.playback.media_metadata_probe_service import MediaMetadataProbeService
+from src.service.playback import media_metadata_probe_service
 from starlette.responses import Response, StreamingResponse
 
 from .common import (
@@ -136,6 +136,20 @@ def _placement_parts(placement: ImportPlacement) -> tuple[str, ...]:
     if parts[0] == "videos" and len(parts) == 2:
         return parts
     raise ValueError("invalid placement")
+
+
+def _probe_media_file(file_path: Path) -> Any:
+    """兼容新后端模块函数 ``probe_file`` 与老后端 ``MediaMetadataProbeService.probe_file``。"""
+    probe_file = getattr(media_metadata_probe_service, "probe_file", None)
+    if callable(probe_file):
+        return probe_file(file_path)
+    probe_service = getattr(media_metadata_probe_service, "MediaMetadataProbeService", None)
+    legacy_probe_file = getattr(probe_service, "probe_file", None)
+    if callable(legacy_probe_file):
+        return legacy_probe_file(file_path)
+    raise ImportError(
+        "src.service.playback.media_metadata_probe_service 缺少 probe_file 与 MediaMetadataProbeService"
+    )
 
 
 @dataclass(frozen=True)
@@ -873,7 +887,7 @@ class LocalStorageProvider(TranslatedErrors):
         _, source_kind = self._source_root_for_ref(source.source_ref, operation="stage_import_file")
         if source_kind != MANUAL_SOURCE_REF_KIND:
             raise self._error("stage_import_file", "unsupported", "storage.error.in_place_manual_only")
-        metadata = MediaMetadataProbeService.probe_file(source_path)
+        metadata = _probe_media_file(source_path)
         return StagedMedia(
             storage_ref=in_place_ref(source_relative, source_identity),
             receipt={
@@ -1014,7 +1028,7 @@ class LocalStorageProvider(TranslatedErrors):
                 raise self._error(op, "invalid_config", "storage.error.operation_aborted")
             else:
                 self._assert_target_complete(existing, operation=op)
-                metadata = MediaMetadataProbeService.probe_file(source_path)
+                metadata = _probe_media_file(source_path)
                 assert existing.target_identity is not None
                 return StagedMedia(
                     storage_ref=media_ref(target_relative),
@@ -1028,7 +1042,7 @@ class LocalStorageProvider(TranslatedErrors):
         if target.exists() or target.is_symlink():
             raise self._error(op, "invalid_config", "storage.error.target_exists")
 
-        metadata = MediaMetadataProbeService.probe_file(source_path)
+        metadata = _probe_media_file(source_path)
         token, target_identity = self._write_staged_target(
             source=source,
             source_path=source_path,
@@ -1167,15 +1181,15 @@ class LocalStorageProvider(TranslatedErrors):
 
     def probe_duration_seconds(self, *, media: MediaHandle) -> int:
         path = self._media_path(media, operation="probe_duration_seconds")
-        return max(0, int(MediaMetadataProbeService.probe_file(path).duration_seconds or 0))
+        return max(0, int(_probe_media_file(path).duration_seconds or 0))
 
     def probe_video_info(self, *, media: MediaHandle) -> JsonObject | None:
-        return MediaMetadataProbeService.probe_file(
+        return _probe_media_file(
             self._media_path(media, operation="probe_video_info")
         ).video_info
 
     def probe_resolution(self, *, media: MediaHandle) -> str | None:
-        resolution = MediaMetadataProbeService.probe_file(
+        resolution = _probe_media_file(
             self._media_path(media, operation="probe_resolution")
         ).resolution
         return resolution if isinstance(resolution, str) else None

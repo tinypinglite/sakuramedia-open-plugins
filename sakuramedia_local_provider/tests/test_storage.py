@@ -353,7 +353,7 @@ def test_stage_in_place_references_source_without_writing_media_root(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(
             duration_seconds=42, resolution="720x1280", video_info={"video": {}}
@@ -395,7 +395,7 @@ def test_in_place_media_validity_key_tracks_source_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=0, resolution=None, video_info=None),
     )
@@ -429,7 +429,7 @@ def test_in_place_media_delete_and_abort_keep_source_file(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=0, resolution=None, video_info=None),
     )
@@ -456,7 +456,7 @@ def test_in_place_cleanup_after_transfer_keeps_source_file(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=0, resolution=None, video_info=None),
     )
@@ -481,7 +481,7 @@ def test_in_place_cleanup_after_transfer_keeps_source_file(
 
 def test_in_place_import_rejects_download_source_ref(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=0, resolution=None, video_info=None),
     )
@@ -777,7 +777,7 @@ def test_stage_is_idempotent_and_layout_has_operation_version(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
+        storage_module.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=42, resolution="720x1280", video_info={"video": {"codec_name": "h264"}}),
     )
@@ -2007,3 +2007,48 @@ def test_finalize_reports_finalize_source_not_found_when_target_dir_becomes_syml
 
     assert error.value.operation == "finalize_import"
     assert error.value.code == "source_not_found"
+
+
+def test_probe_falls_back_to_legacy_probe_service_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, library, media_root, _import_root = _provider(tmp_path)
+    media_file = media_root / "videos/clip.mp4"
+    media_file.parent.mkdir(parents=True, exist_ok=True)
+    media_file.write_bytes(b"placeholder")
+    calls: list[Path] = []
+
+    class _LegacyProbeService:
+        @classmethod
+        def probe_file(cls, file_path: Path) -> SimpleNamespace:
+            calls.append(file_path)
+            return SimpleNamespace(
+                duration_seconds=95,
+                resolution="1920x1080",
+                video_info={"video": {"codec_name": "h264"}},
+            )
+
+    monkeypatch.setattr(
+        storage_module,
+        "media_metadata_probe_service",
+        SimpleNamespace(MediaMetadataProbeService=_LegacyProbeService),
+    )
+    media = _media(library, "videos/clip.mp4")
+
+    assert provider.probe_duration_seconds(media=media) == 95
+    assert provider.probe_video_info(media=media) == {"video": {"codec_name": "h264"}}
+    assert provider.probe_resolution(media=media) == "1920x1080"
+    assert calls == [media_file, media_file, media_file]
+
+
+def test_probe_raises_when_neither_probe_entrypoint_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, library, media_root, _import_root = _provider(tmp_path)
+    media_file = media_root / "videos/clip.mp4"
+    media_file.parent.mkdir(parents=True, exist_ok=True)
+    media_file.write_bytes(b"placeholder")
+    monkeypatch.setattr(storage_module, "media_metadata_probe_service", SimpleNamespace())
+
+    with pytest.raises(ImportError):
+        provider.probe_duration_seconds(media=_media(library, "videos/clip.mp4"))
