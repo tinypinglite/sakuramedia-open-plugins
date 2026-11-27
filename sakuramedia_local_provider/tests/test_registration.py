@@ -5,7 +5,6 @@ from functools import partial
 from pathlib import Path
 
 from sakuramedia_local_provider.plugin import DISPLAY_NAME, PLUGIN_ID, register
-
 from src.plugins import HOST_API_VERSION, PluginContext
 from src.plugins.i18n import PluginI18n
 from src.plugins.provider_protocol import MEDIA_PROVIDER_EXTENSION_KEY

@@ -10,14 +10,13 @@ from typing import ClassVar
 
 import pytest
 from sakuramedia_local_provider import qbittorrent
-from typing_extensions import Self
-
 from src.plugins.provider_protocol import (
     DownloadClientHandle,
     DownloadSubmission,
     LibraryHandle,
     ProviderOperationError,
 )
+from typing_extensions import Self
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -784,3 +783,67 @@ def test_connection_errors_are_retryable_unavailable(provider) -> None:
         client.list_tasks()
     assert error.value.code == "unavailable"
     assert error.value.retryable is True
+
+
+def test_component_declares_supported_source_kinds() -> None:
+    assert qbittorrent.QbittorrentDownloadComponent.supported_source_kinds == frozenset(
+        {"magnet", "torrent"}
+    )
+
+
+def test_map_qb_state_maps_force_dl_to_downloading() -> None:
+    assert qbittorrent.map_qb_state("forceDL") == "downloading"
+    assert qbittorrent.map_qb_state("forcedDL") == "downloading"
+
+
+def test_submit_corrupt_uploaded_torrent_bytes_raises_invalid_config(
+    monkeypatch: pytest.MonkeyPatch, provider
+) -> None:
+    client, _fake = provider
+    lt_module = types.ModuleType("libtorrent")
+    lt_module.torrent_info = lambda _payload: (_ for _ in ()).throw(RuntimeError("bad bencode"))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "libtorrent", lt_module)
+
+    with pytest.raises(ProviderOperationError) as error:
+        client.submit(
+            submission=DownloadSubmission(
+                source_uri=f"magnet:?xt=urn:btih:{HASH}",
+                display_name="Corrupt",
+                torrent_bytes=b"not-a-torrent",
+            )
+        )
+
+    assert error.value.code == "invalid_config"
+    assert error.value.retryable is False
+
+
+def test_test_client_rejects_unknown_config_keys(tmp_path: Path) -> None:
+    component = qbittorrent.QbittorrentDownloadComponent(data_dir=tmp_path / "plugin-data")
+    library = LibraryHandle(1, "local", {"media_root_path": str(tmp_path / "media")}, None)
+
+    report = component.test_client(
+        submitted_config={
+            "base_url": "https://qb.example",
+            "username": "admin",
+            "password": "secret",
+            "remote_save_root": "/downloads",
+            "backend_import_root_path": str(tmp_path / "downloads"),
+            "unexpected_key": "x",
+        },
+        library=library,
+    )
+
+    assert report.status == "failed"
+    assert report.checks[0].code == "invalid_config"
+
+
+def test_delete_ignores_short_non_btih_remote_id_during_leftover_cleanup(provider) -> None:
+    client, fake = provider
+    backend_root = Path(client.backend_import_root_path)
+    unrelated = backend_root / "important-1"
+    unrelated.mkdir(parents=True)
+    fake.items = []
+
+    client.delete_task(remote_id="1", delete_files=True)
+
+    assert unrelated.exists()

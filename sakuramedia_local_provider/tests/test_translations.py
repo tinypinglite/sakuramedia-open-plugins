@@ -16,7 +16,6 @@ from sakuramedia_local_provider.plugin import (
 )
 from sakuramedia_local_provider.qbittorrent import QbittorrentDownloadComponent
 from sakuramedia_local_provider.storage import LocalStorageProvider
-
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
 from src.plugins import PluginContext
 from src.plugins.i18n import PluginI18n

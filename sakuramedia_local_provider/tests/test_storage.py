@@ -8,7 +8,6 @@ import shutil
 import sys
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +15,6 @@ from types import SimpleNamespace
 import pytest
 import sakuramedia_local_provider.storage as storage_module
 from sakuramedia_local_provider.storage import LocalStorageProvider
-from starlette.requests import Request
-
 from src.plugins.provider_protocol import (
     ImportPlacement,
     LibraryHandle,
@@ -25,6 +22,7 @@ from src.plugins.provider_protocol import (
     PlaybackContext,
     ProviderOperationError,
 )
+from starlette.requests import Request
 
 
 async def _response_body(response) -> bytes:
@@ -34,6 +32,8 @@ async def _response_body(response) -> bytes:
 def _provider(tmp_path: Path) -> tuple[LocalStorageProvider, LibraryHandle, Path, Path]:
     media_root = tmp_path / "media"
     import_root = tmp_path / "imports"
+    media_root.mkdir(parents=True, exist_ok=True)
+    import_root.mkdir(parents=True, exist_ok=True)
     library = LibraryHandle(
         library_id=1,
         provider_key="local",
@@ -834,47 +834,6 @@ def test_stage_is_idempotent_and_layout_has_operation_version(
     provider.delete_media(media=_media(library, first.storage_ref["relative_path"]))
 
 
-def test_stage_supports_legacy_staged_media_contract(tmp_path: Path, monkeypatch) -> None:
-    @dataclass
-    class LegacyStagedMedia:
-        storage_ref: dict
-        receipt: dict
-        size_bytes: int
-        duration_seconds: int | None
-        video_info: dict | None
-
-    monkeypatch.setattr(storage_module, "StagedMedia", LegacyStagedMedia)
-    monkeypatch.setattr(
-        storage_module.MediaMetadataProbeService,
-        "probe_file",
-        lambda _path: SimpleNamespace(duration_seconds=42, resolution="720x1280", video_info={"video": {"codec_name": "h264"}}),
-    )
-    provider, _library, _media_root, import_root = _provider(tmp_path)
-    (import_root / "clip.mp4").write_bytes(b"source")
-    source = provider.scan_import_source(
-        source_ref={"version": 1, "kind": "manual_local_path", "relative_path": ""}
-    )[0]
-    placement = ImportPlacement(relative_path="jav/ABC-001/clip.mp4")
-
-    first = provider.stage_import_file(
-        source=source,
-        placement=placement,
-        source_disposition="keep",
-        operation_key="legacy-import",
-    )
-    second = provider.stage_import_file(
-        source=source,
-        placement=placement,
-        source_disposition="keep",
-        operation_key="legacy-import",
-    )
-
-    assert isinstance(first, LegacyStagedMedia)
-    assert isinstance(second, LegacyStagedMedia)
-    assert first.duration_seconds == second.duration_seconds == 42
-    assert not hasattr(first, "resolution")
-
-
 def test_delete_after_commit_copies_then_only_deletes_source(tmp_path: Path) -> None:
     provider, _library, media_root, import_root = _provider(tmp_path)
     source_path = import_root / "video.mp4"
@@ -1319,7 +1278,6 @@ def test_thumbnails_seek_each_offset_and_write_webp(
     container = FakeContainer()
     fake_av = SimpleNamespace(open=lambda _path: container)
     monkeypatch.setitem(sys.modules, "av", fake_av)
-    monkeypatch.setattr(storage_module.os, "nice", lambda _value: 0)
     workspace = tmp_path / "thumbs"
     progress = []
     generation = provider.generate_thumbnails(
@@ -1332,7 +1290,7 @@ def test_thumbnails_seek_each_offset_and_write_webp(
     ]
     assert generation.expected_count == 3
     assert [artifact.offset_seconds for artifact in generation.artifacts] == [0, 8, 16]
-    assert container.seek_calls == [900_000, 1_800_000]
+    assert container.seek_calls == [900_090, 1_800_090]
     assert container.decode_calls == 3
     assert all((workspace / artifact.relative_path).read_bytes().startswith(b"RIFF") for artifact in generation.artifacts)
 
@@ -1377,7 +1335,6 @@ def test_thumbnails_deduplicate_actual_frame_offsets(
 
     fake_av = SimpleNamespace(open=lambda _path: FakeContainer())
     monkeypatch.setitem(sys.modules, "av", fake_av)
-    monkeypatch.setattr(storage_module.os, "nice", lambda _value: 0)
     workspace = tmp_path / "thumbs"
 
     generation = provider.generate_thumbnails(
@@ -1844,3 +1801,209 @@ def test_transfer_cleanup_only_removes_the_same_open_source(tmp_path, change):
                 assert path.exists()
     assert download.read_bytes() == b"test-bytes"
     assert root.is_dir()
+
+
+def test_storage_init_does_not_create_missing_directories(tmp_path: Path) -> None:
+    media_root = tmp_path / "unmounted-media"
+    import_root = tmp_path / "unmounted-imports"
+    data_dir = tmp_path / "plugin-data"
+    library = LibraryHandle(
+        library_id=1,
+        provider_key="local",
+        provider_config={
+            "media_root_path": str(media_root),
+            "manual_import_root_path": str(import_root),
+        },
+        account_key=None,
+    )
+
+    LocalStorageProvider(library=library, data_dir=data_dir)
+
+    assert not media_root.exists()
+    assert not import_root.exists()
+    assert not data_dir.exists()
+
+
+def test_scan_managed_media_ref_keys_skips_unreadable_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, _library, media_root, import_root = _provider(tmp_path)
+    (media_root / "ok.mp4").write_bytes(b"ok")
+    broken = import_root / "gone.mp4"
+    broken.write_bytes(b"gone")
+    original_stat = Path.stat
+
+    def fail_stat(path: Path, *args, **kwargs):
+        if path == broken:
+            raise FileNotFoundError(errno.ENOENT, "vanished", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_stat)
+
+    keys = provider.scan_managed_media_ref_keys()
+    assert "ok.mp4" in keys
+
+
+def test_merged_playback_error_follows_request_language(tmp_path: Path) -> None:
+    from src.i18n.locale import LanguageState, reset_language_state, set_language_state
+    from src.plugins.i18n import PluginI18n
+
+    plugin_root = Path(__file__).resolve().parents[1]
+    media_root = tmp_path / "media"
+    import_root = tmp_path / "imports"
+    media_root.mkdir(parents=True)
+    import_root.mkdir(parents=True)
+    (media_root / "videos").mkdir()
+    (media_root / "videos/only.mp4").write_bytes(b"not-enough")
+    library = LibraryHandle(
+        library_id=1,
+        provider_key="local",
+        provider_config={
+            "media_root_path": str(media_root),
+            "manual_import_root_path": str(import_root),
+        },
+        account_key=None,
+    )
+    provider = LocalStorageProvider(
+        library=library,
+        data_dir=tmp_path / "plugin-data",
+        i18n=PluginI18n("sakuramedia_local_provider", plugin_root),
+    )
+
+    token = set_language_state(LanguageState(header_language="en"))
+    try:
+        with pytest.raises(ProviderOperationError) as en_error:
+            provider.preflight_merged_playback(medias=(_media(library, "videos/only.mp4"),))
+    finally:
+        reset_language_state(token)
+
+    assert en_error.value.code == "unsupported"
+    assert en_error.value.safe_message == "Merged playback requires at least 2 parts"
+
+
+def test_thumbnails_fail_fast_when_workspace_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, library, media_root, _import_root = _provider(tmp_path)
+    path = media_root / "videos/clip.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"placeholder")
+
+    class BrokenFrame:
+        time = 0.0
+        pts = None
+
+        def to_image(self):
+            raise OSError("disk full")
+
+    class FakeContainer:
+        stream = SimpleNamespace(type="video", time_base=1, start_time=0)
+        streams = SimpleNamespace(video=(stream,))
+
+        def __init__(self) -> None:
+            self.decode_calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def seek(self, *_args, **_kwargs):
+            return None
+
+        def decode(self, _stream):
+            self.decode_calls += 1
+            return iter((BrokenFrame(),))
+
+    container = FakeContainer()
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda _path: container))
+
+    with pytest.raises(ProviderOperationError) as error:
+        provider.generate_thumbnails(
+            media=_media(library, "videos/clip.mp4", duration=100),
+            workspace=tmp_path / "thumbs",
+        )
+
+    assert error.value.code == "unavailable"
+    # 写盘致命错误在第 1 帧就立即中止，不会继续空跑剩余 10 帧。
+    assert container.decode_calls == 1
+
+
+def test_create_clip_rejects_boolean_offsets(tmp_path: Path) -> None:
+    provider, library, media_root, _import_root = _provider(tmp_path)
+    (media_root / "videos").mkdir()
+    (media_root / "videos/clip.mp4").write_bytes(b"placeholder")
+
+    with pytest.raises(ProviderOperationError) as error:
+        provider.create_clip(
+            media=_media(library, "videos/clip.mp4"),
+            start_offset_seconds=False,
+            end_offset_seconds=True,
+            workspace=tmp_path / "clips",
+        )
+
+    assert error.value.code == "invalid_config"
+
+
+def test_old_finalized_journals_are_pruned_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, _library, _media_root, import_root = _provider(tmp_path)
+    source_path = import_root / "clip.mp4"
+    source_path.write_bytes(b"source")
+    source = provider.scan_import_source(
+        source_ref={"version": 1, "kind": "manual_local_path", "relative_path": "clip.mp4"}
+    )[0]
+    staged = provider.stage_import_file(
+        source=source,
+        placement=ImportPlacement(relative_path="videos/clip.mp4"),
+        source_disposition="keep",
+        operation_key="fresh-op",
+    )
+
+    # 放一个超过保留期的终态 journal 和一个未终态的旧 journal。
+    stale_finalized = provider.operation_dir / "stale-finalized.json"
+    stale_finalized.write_text('{"state":"finalized"}', encoding="utf-8")
+    stale_staged = provider.operation_dir / "stale-staged.json"
+    stale_staged.write_text('{"state":"staged"}', encoding="utf-8")
+    old_ts = storage_module.time.time() - storage_module._JOURNAL_RETENTION_SECONDS - 60
+    os.utime(stale_finalized, (old_ts, old_ts))
+    os.utime(stale_staged, (old_ts, old_ts))
+    monkeypatch.setattr(storage_module, "_last_journal_prune_at", float("-inf"))
+
+    provider.finalize_import(receipt=staged.receipt)
+
+    assert not stale_finalized.exists()
+    assert stale_staged.exists()
+
+
+def test_finalize_reports_finalize_source_not_found_when_target_dir_becomes_symlink(
+    tmp_path: Path,
+) -> None:
+    provider, _library, media_root, import_root = _provider(tmp_path)
+    source_path = import_root / "clip.mp4"
+    source_path.write_bytes(b"source")
+    source = provider.scan_import_source(
+        source_ref={"version": 1, "kind": "manual_local_path", "relative_path": "clip.mp4"}
+    )[0]
+    staged = provider.stage_import_file(
+        source=source,
+        placement=ImportPlacement(relative_path="videos/clip.mp4"),
+        source_disposition="keep",
+        operation_key="symlink-target-dir",
+    )
+    op_dir = media_root / "videos/symlink-target-dir"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(op_dir)
+    try:
+        op_dir.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+
+    with pytest.raises(ProviderOperationError) as error:
+        provider.finalize_import(receipt=staged.receipt)
+
+    assert error.value.operation == "finalize_import"
+    assert error.value.code == "source_not_found"

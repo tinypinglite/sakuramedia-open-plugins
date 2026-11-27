@@ -1,4 +1,4 @@
-"""Host API v4 bundle registration for local media storage."""
+"""本地媒体存储与 qBittorrent 插件注册入口。"""
 
 from __future__ import annotations
 
@@ -18,22 +18,22 @@ from src.plugins.provider_protocol import (
     JsonObject,
     LibraryHandle,
     PreparedLibrary,
-    ProviderOperationError,
 )
 from src.scheduler.contracts import JobDefinition
 
 from .cleanup import cleanup_empty_media_dirs
+from .common import TranslatedErrors, normalize_root_path
 from .plugin_paths import plugin_root
 from .qbittorrent import QbittorrentDownloadComponent
-from .storage import LocalStorageProvider, _reject_symlink_components
+from .storage import LocalStorageProvider
 from .translations import Translator, text, text_map
 
 PLUGIN_ID = "sakuramedia_local_provider"
 DISPLAY_NAME = "本地存储与 qBittorrent"
 DISPLAY_NAME_I18N = text_map("manifest.display_name")
-VERSION = json.loads(
-    (plugin_root() / "manifest.json").read_text(encoding="utf-8")
-)["version"]
+VERSION = json.loads((plugin_root() / "manifest.json").read_text(encoding="utf-8"))["version"]
+
+_ALLOWED_LIBRARY_CONFIG_KEYS = frozenset({"media_root_path", "manual_import_root_path"})
 
 LIBRARY_CONFIG_FIELDS = (
     ConfigField(
@@ -61,17 +61,7 @@ LIBRARY_CONFIG_FIELDS = (
 )
 
 
-def _normalise_path(value: object) -> str:
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise ValueError("invalid path")
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    _reject_symlink_components(path)
-    return str(path.resolve(strict=False))
-
-
-class LocalMediaProviderBundle:
+class LocalMediaProviderBundle(TranslatedErrors):
     provider_key = "local"
     display_name = DISPLAY_NAME
     display_name_i18n = DISPLAY_NAME_I18N
@@ -91,47 +81,36 @@ class LocalMediaProviderBundle:
         submitted_config: JsonObject,
         previous: LibraryHandle | None,
     ) -> PreparedLibrary:
+        del previous
         if not isinstance(submitted_config, dict):
-            raise ProviderOperationError(
-                provider_key=self.provider_key,
-                operation="prepare_library",
-                code="invalid_config",
-                safe_message=self.translations.t("storage.error.invalid_config"),
-                retryable=False,
-            )
-        if set(submitted_config) != {"media_root_path", "manual_import_root_path"}:
-            raise ProviderOperationError(
-                provider_key=self.provider_key,
-                operation="prepare_library",
-                code="invalid_config",
-                safe_message=self.translations.t("storage.error.invalid_config_fields"),
-                retryable=False,
+            raise self._error("prepare_library", "invalid_config", "storage.error.invalid_config")
+        if set(submitted_config) != _ALLOWED_LIBRARY_CONFIG_KEYS:
+            raise self._error(
+                "prepare_library", "invalid_config", "storage.error.invalid_config_fields"
             )
         try:
             config = {
-                "media_root_path": _normalise_path(submitted_config["media_root_path"]),
-                "manual_import_root_path": _normalise_path(
-                    submitted_config["manual_import_root_path"]
+                "media_root_path": str(normalize_root_path(submitted_config["media_root_path"])),
+                "manual_import_root_path": str(
+                    normalize_root_path(submitted_config["manual_import_root_path"])
                 ),
             }
         except (OSError, ValueError) as exc:
-            raise ProviderOperationError(
-                provider_key=self.provider_key,
-                operation="prepare_library",
-                code="invalid_config",
-                safe_message=self.translations.t("storage.error.invalid_library_path"),
-                retryable=False,
+            raise self._error(
+                "prepare_library", "invalid_config", "storage.error.invalid_library_path"
             ) from exc
         return PreparedLibrary(provider_config=config, account_key=None)
 
     def build_storage(self, *, library: LibraryHandle) -> LocalStorageProvider:
         return LocalStorageProvider(
-            library=library, data_dir=self.data_dir, i18n=self.translations.i18n
+            library=library,
+            data_dir=self.data_dir,
+            i18n=self.translations.i18n,
         )
 
 
 def register(context: PluginContext) -> PluginRegistration:
-    """Declare the provider without touching configured library paths."""
+    """声明本地存储 Provider 与空目录清理任务，注册期不触碰任何媒体库目录。"""
     bundle = LocalMediaProviderBundle(data_dir=context.data_dir, i18n=context.i18n)
 
     return PluginRegistration(
@@ -151,7 +130,5 @@ def register(context: PluginContext) -> PluginRegistration:
                 handler=partial(cleanup_empty_media_dirs, i18n=context.i18n),
             ),
         ),
-        extensions=(
-            PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        ),
+        extensions=(PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),),
     )

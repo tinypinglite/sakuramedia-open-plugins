@@ -1,18 +1,21 @@
-"""Manual, sequential cleanup of empty local media directories."""
+"""手动、顺序清理本地媒体库 jav/ 与 videos/ 下的空子目录。"""
 
 from __future__ import annotations
 
 import errno
 import os
 import time
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
 from .translations import Translator
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_MANAGED_SUBDIRS = ("jav", "videos")
 
 
 @dataclass
@@ -23,10 +26,10 @@ class _Directory:
 
 
 class _Progress:
-    def __init__(self, reporter, i18n=None):
+    def __init__(self, reporter: Any, i18n: object | None = None) -> None:
         self.reporter = reporter
         self.translations = Translator(i18n)
-        self.stats = {
+        self.stats: dict[str, int] = {
             "scanned": 0,
             "scanned_entries": 0,
             "processed": 0,
@@ -41,11 +44,11 @@ class _Progress:
         self.total = 0
         self.last_report = self.last_log = float("-inf")
 
-    def report(self, action_key, *, force=False):
+    def report(self, action_key: str, *, force: bool = False) -> None:
         now = time.monotonic()
-        report = force or now - self.last_report >= 2
-        log = force or now - self.last_log >= 10
-        if not report and not log:
+        should_report = force or now - self.last_report >= 2
+        should_log = force or now - self.last_log >= 10
+        if not should_report and not should_log:
             return
         s = self.stats
         current = s["scanned"] if self.stage == 1 else s["processed"]
@@ -76,7 +79,7 @@ class _Progress:
             failed=s["failed"],
             scan_errors=s["scan_errors"],
         )
-        if report:
+        if should_report:
             summary = dict(s)
             if self.stage == 1:
                 summary.pop("pending")
@@ -90,23 +93,23 @@ class _Progress:
                     }
                 )
             self.last_report = now
-        if log:
+        if should_log:
             logger.info("本地空目录清理 {}", text)
             self.last_log = now
 
-    def scan_error(self, path, exc):
+    def scan_error(self, target: object, exc: Exception) -> None:
         self.stats["scan_errors"] += 1
-        logger.warning("本地空目录扫描失败 path={} error={}", path, exc)
+        logger.warning("本地空目录扫描失败 path={} error={}", target, exc)
 
-    def finish(self, outcome):
+    def finish(self, outcome: str) -> None:
         self.stats["processed"] += 1
         self.stats[outcome] += 1
         self.stats["pending"] -= 1
         self.report("cleanup.action.processing")
 
 
-def _open_root(path):
-    # Anchor every component without following symlinks, including configured ancestors.
+def _open_root(path: Path) -> int:
+    """从根目录逐级用 O_NOFOLLOW 打开目标目录，确保祖先路径不含符号链接。"""
     fd = os.open(path.anchor, _DIRECTORY_FLAGS)
     try:
         for part in path.parts[1:]:
@@ -119,9 +122,9 @@ def _open_root(path):
         raise
 
 
-def _scan(root, progress, protected):
+def _scan(root: _Directory, progress: _Progress, protected: set[Path]) -> None:
     fd = _open_root(root.path)
-    frames = [(root, fd, None)]
+    frames: list[tuple[_Directory, int, Iterator[_Directory] | None]] = [(root, fd, None)]
     try:
         while frames:
             node, fd, children = frames[-1]
@@ -133,9 +136,7 @@ def _scan(root, progress, protected):
                             progress.stats["scanned_entries"] += 1
                             progress.report("cleanup.action.reading_entries")
                             path = node.path / entry.name
-                            if path not in protected and entry.is_dir(
-                                follow_symlinks=False
-                            ):
+                            if path not in protected and entry.is_dir(follow_symlinks=False):
                                 node.children.append(_Directory(path))
                             else:
                                 node.blocked = True
@@ -145,6 +146,7 @@ def _scan(root, progress, protected):
                     progress.scan_error(node.path, exc)
                 children = iter(node.children)
                 frames[-1] = (node, fd, children)
+
             child = next(children, None)
             if child is None:
                 os.close(fd)
@@ -161,11 +163,11 @@ def _scan(root, progress, protected):
             else:
                 frames.append((child, child_fd, None))
     finally:
-        for _, fd, _ in frames:
-            os.close(fd)
+        for _, open_fd, _ in frames:
+            os.close(open_fd)
 
 
-def _count_children(root):
+def _count_children(root: _Directory) -> int:
     count = 0
     stack = list(root.children)
     while stack:
@@ -175,11 +177,11 @@ def _count_children(root):
     return count
 
 
-def _clean(root, progress):
+def _clean(root: _Directory, progress: _Progress) -> None:
     if not root.children:
         return
     fd = _open_root(root.path)
-    frames = [(root, fd, iter(root.children))]
+    frames: list[tuple[_Directory, int, Iterator[_Directory]]] = [(root, fd, iter(root.children))]
     try:
         while frames:
             node, parent_fd, children = frames[-1]
@@ -191,29 +193,26 @@ def _clean(root, progress):
                     continue
                 try:
                     progress.report("cleanup.action.opening_target")
-                    child_fd = os.open(
-                        child.path.name, _DIRECTORY_FLAGS, dir_fd=parent_fd
-                    )
+                    child_fd = os.open(child.path.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
                 except OSError as exc:
-                    # Descendants cannot be reached safely after this directory changed.
+                    # 目录在扫描后已消失或被替换，无法安全深入其子树。
                     outcome = (
                         "skipped"
                         if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
                         else "failed"
                     )
-                    logger.warning(
-                        "本地空目录清理无法访问 path={} error={}", child.path, exc
-                    )
+                    logger.warning("本地空目录清理无法访问 path={} error={}", child.path, exc)
                     for _ in range(1 + _count_children(child)):
                         progress.finish(outcome)
                     node.blocked = True
                 else:
                     frames.append((child, child_fd, iter(child.children)))
                 continue
+
             os.close(parent_fd)
             frames.pop()
             if not frames:
-                break  # The jav/videos root itself is never removed.
+                break  # 永不删除 jav/videos 顶层入口目录本身。
             parent, parent_fd, _ = frames[-1]
             outcome = "skipped"
             if not node.blocked:
@@ -229,18 +228,16 @@ def _clean(root, progress):
                         errno.ELOOP,
                     ):
                         outcome = "failed"
-                        logger.warning(
-                            "本地空目录删除失败 path={} error={}", node.path, exc
-                        )
+                        logger.warning("本地空目录删除失败 path={} error={}", node.path, exc)
             if outcome != "succeeded":
                 parent.blocked = True
             progress.finish(outcome)
     finally:
-        for _, fd, _ in frames:
-            os.close(fd)
+        for _, open_fd, _ in frames:
+            os.close(open_fd)
 
 
-def _load_media_libraries():
+def _load_media_libraries() -> Sequence[Any]:
     from src.model import MediaLibrary
 
     return tuple(
@@ -250,11 +247,17 @@ def _load_media_libraries():
     )
 
 
-def cleanup_empty_media_dirs(reporter, params, *, i18n=None):
+def cleanup_empty_media_dirs(
+    reporter: Any,
+    params: dict[str, Any],
+    *,
+    i18n: object | None = None,
+) -> dict[str, int]:
+    del params
     progress = _Progress(reporter, i18n)
     progress.report("cleanup.action.reading_libraries", force=True)
-    roots = []
-    media_roots = set()
+    roots: list[_Directory] = []
+    media_roots: set[Path] = set()
     for library in _load_media_libraries():
         try:
             value = library.provider_config["media_root_path"]
@@ -262,14 +265,15 @@ def cleanup_empty_media_dirs(reporter, params, *, i18n=None):
                 raise ValueError("invalid media_root_path")
             media_root = Path(os.path.abspath(Path(value).expanduser()))
         except (KeyError, TypeError, ValueError) as exc:
-            progress.scan_error(f"媒体库 {library.id}", exc)
+            progress.scan_error(f"library_id={library.id}", exc)
             continue
         media_roots.add(media_root)
+
     protected = media_roots | {
-        root / name for root in media_roots for name in ("jav", "videos")
+        root / name for root in media_roots for name in _MANAGED_SUBDIRS
     }
     for index, media_root in enumerate(sorted(media_roots), 1):
-        for name in ("jav", "videos"):
+        for name in _MANAGED_SUBDIRS:
             path = media_root / name
             progress.location = progress.translations.t(
                 "cleanup.location.library",
@@ -286,13 +290,16 @@ def cleanup_empty_media_dirs(reporter, params, *, i18n=None):
                 progress.scan_error(path, exc)
                 continue
             roots.append(root)
+
     progress.location = ""
     progress.total = progress.stats["scanned"]
     progress.report("cleanup.action.scan_finished", force=True)
+
     progress.stage = 2
     progress.total = sum(_count_children(root) for root in roots)
     progress.stats["pending"] = progress.total
     progress.report("cleanup.action.starting_clean", force=True)
+
     for index, root in enumerate(roots, 1):
         progress.location = progress.translations.t(
             "cleanup.location.directory",
@@ -311,6 +318,7 @@ def cleanup_empty_media_dirs(reporter, params, *, i18n=None):
             )
             for _ in range(_count_children(root)):
                 progress.finish(outcome)
+
     progress.location = ""
     progress.report(
         "cleanup.action.done_with_scan_errors"
