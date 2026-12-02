@@ -11,10 +11,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .plugin_paths import plugin_root
-
 _LOCALES = ("zh-CN", "en")
-_DIR = plugin_root() / "i18n"
+_DIR = Path(__file__).resolve().parent / "i18n"
 _logger = logging.getLogger(__name__)
 
 

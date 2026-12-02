@@ -38,97 +38,21 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --prerelease "$PRERELEASE"
 
-  build:
-    needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - name: Compile in backend base image
-        env:
-          PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            -e PLUGIN_ID -e ARCH \
-            -v "$PWD:/work" -w /work \
-            python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee2590ab702b82250ab2385735a \
-            bash .github/scripts/build_in_container.sh "$PLUGIN_ID" "$ARCH" "/work/dist/$ARCH"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: so-${{ matrix.arch }}
-          path: dist/${{ matrix.arch }}/*.so
-          if-no-files-found: error
-
-  verify:
-    needs: [validate, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: so-${{ matrix.arch }}
-          path: dist/so
-      - name: Assemble and load-test compiled plugin
-        env:
-          PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
-        run: |
-          set -euo pipefail
-          plugin_dir="poc/plugins/$PLUGIN_ID"
-          mkdir -p "$plugin_dir"
-          cp .github/scripts/plugin_shim.py "$plugin_dir/__init__.py"
-          cp "$PLUGIN_ID/manifest.json" "$plugin_dir/manifest.json"
-          cp dist/so/*.so "$plugin_dir/"
-          cp "$PLUGIN_ID/LICENSE" "$plugin_dir/" || true
-          for extra in i18n prompts top250.json; do
-            if [ -e "$PLUGIN_ID/$extra" ]; then
-              cp -R "$PLUGIN_ID/$extra" "$plugin_dir/$extra"
-            fi
-          done
-          docker run --rm \
-            -e PYTHONPATH=/app -w /app \
-            --entrypoint python \
-            -v "$PWD/poc:/poc" \
-            -v "$PWD/.github/scripts/verify_compiled_plugin.py:/verify.py" \
-            tinyping/sakuramediabe:latest /verify.py "$PLUGIN_ID"
-
   package:
-    needs: [validate, build, verify]
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          pattern: so-*
-          merge-multiple: true
-          path: dist/so
-      - name: Assemble plugin zip
+          python-version: "3.10"
+      - name: Assemble pure-Python plugin zip
         env:
           PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
         run: |
           set -euo pipefail
           python .github/scripts/package_plugin.py \
             --plugin-dir "$PLUGIN_ID" \
-            --so-dir dist/so \
-            --shim .github/scripts/plugin_shim.py \
             --output-dir dist \
             --release-api-url "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/$PLUGIN_ID.json"
       - uses: actions/upload-artifact@v4
@@ -137,8 +61,34 @@ jobs:
           path: dist/*.zip*
           if-no-files-found: error
 
-  publish:
+  verify:
     needs: [validate, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-package
+          path: dist
+      - name: Unpack zip and load-test in backend image
+        env:
+          PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
+          ZIP_NAME: ${{ needs.validate.outputs.plugin_id }}-${{ needs.validate.outputs.version }}.zip
+        run: |
+          set -euo pipefail
+          plugin_dir="poc/plugins/$PLUGIN_ID"
+          mkdir -p "$plugin_dir"
+          unzip -q "dist/$ZIP_NAME" -d "$plugin_dir"
+          docker run --rm \
+            -e PYTHONPATH=/app -w /app \
+            --entrypoint python \
+            -v "$PWD/poc:/poc" \
+            -v "$PWD/.github/scripts/verify_plugin.py:/verify.py" \
+            tinyping/sakuramediabe:latest /verify.py "$PLUGIN_ID"
+
+  publish:
+    needs: [validate, package, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write

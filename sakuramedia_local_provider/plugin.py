@@ -23,7 +23,6 @@ from src.scheduler.contracts import JobDefinition
 
 from .cleanup import cleanup_empty_media_dirs
 from .common import TranslatedErrors, normalize_root_path
-from .plugin_paths import plugin_root
 from .qbittorrent import QbittorrentDownloadComponent
 from .storage import LocalStorageProvider
 from .translations import Translator, text, text_map
@@ -31,7 +30,9 @@ from .translations import Translator, text, text_map
 PLUGIN_ID = "sakuramedia_local_provider"
 DISPLAY_NAME = "本地存储与 qBittorrent"
 DISPLAY_NAME_I18N = text_map("manifest.display_name")
-VERSION = json.loads((plugin_root() / "manifest.json").read_text(encoding="utf-8"))["version"]
+VERSION = json.loads(
+    (Path(__file__).resolve().parent / "manifest.json").read_text(encoding="utf-8")
+)["version"]
 
 _ALLOWED_LIBRARY_CONFIG_KEYS = frozenset({"media_root_path", "manual_import_root_path"})
 

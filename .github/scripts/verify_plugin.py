@@ -1,4 +1,4 @@
-"""Load a compiled plugin inside the backend image and check its registration."""
+"""Load a packaged pure-Python plugin inside the backend image and check registration."""
 
 import sys
 from pathlib import Path
