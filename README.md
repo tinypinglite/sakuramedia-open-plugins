@@ -1,12 +1,13 @@
 # SakuraMedia 开源插件
 
-SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和提交 PR。插件包（编译后的 zip）发布在本仓 Releases，并通过 [SakuraMedia 插件市场](https://tinypinglite.github.io/sakuramedia-plugin-market/) 分发。
+SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和提交 PR。插件包（纯 Python `.py` 源码 zip）发布在本仓 Releases，并通过 [SakuraMedia 插件市场](https://tinypinglite.github.io/sakuramedia-plugin-market/) 分发。
 
 ## 插件
 
 | 插件 | plugin_id | 说明 |
 | --- | --- | --- |
 | 本地存储与 qBittorrent | `sakuramedia_local_provider` | 接入本地媒体目录，提供手动导入、qBittorrent 下载、后端代理播放、缩略图和片段。[说明](sakuramedia_local_provider/README.md) |
+| SakuraMedia 更多影片 | `sakuramedia_new_more_movies` | 匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展影片列表。[说明](sakuramedia_new_more_movies/README.md) |
 
 ## 安装
 
@@ -24,7 +25,7 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 
 1. 修改插件 `manifest.json` 里的 `version`（新插件先落到 main）
 2. 打 tag `<plugin_id>-v<version>` 并发布 Release
-3. 流水线在 amd64、arm64 上编译为 `.so`，做加载校验后打包成 `zip` + `.sha256` 传到该 Release
+3. 流水线直接打包为纯 Python `zip` + `.sha256`，在后端镜像中做加载校验后传到该 Release
 4. 需要让市场收录时，再往 `sakuramedia-plugin-market` 提交 `plugins/<plugin_id>.json`（`source: external`、`repo` 指向本仓）；之后每次发版都会自动同步，客户端即可看到新版本
 
 ## 参与贡献

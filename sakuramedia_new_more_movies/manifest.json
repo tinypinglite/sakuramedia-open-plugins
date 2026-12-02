@@ -1,0 +1,23 @@
+{
+  "plugin_id": "sakuramedia_new_more_movies",
+  "display_name": "SakuraMedia 更多影片",
+  "display_name_i18n": {
+    "zh-CN": "SakuraMedia 更多影片",
+    "en": "SakuraMedia More Movies"
+  },
+  "description": "匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展可浏览的影片列表。",
+  "description_i18n": {
+    "zh-CN": "匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展可浏览的影片列表。",
+    "en": "Anonymously tracks latest JavDB censored releases and gradually imports popular historical titles from DMM bookmark rankings."
+  },
+  "version": "0.0.1",
+  "host_api_version": 18,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [
+    "beautifulsoup4>=4.12,<5"
+  ],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_new_more_movies.json"
+}
