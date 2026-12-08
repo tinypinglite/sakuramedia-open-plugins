@@ -1,0 +1,11 @@
+{
+  "plugin_id": "sakuramedia_movie_scrape_translate",
+  "display_name": "SakuraMedia 影片文案抓取与翻译",
+  "version": "0.0.7",
+  "host_api_version": 18,
+  "settings_model": "DmmSettings",
+  "requires_python": ">=3.10,<3.11",
+  "author": "tinyping",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_movie_scrape_translate.json"
+}

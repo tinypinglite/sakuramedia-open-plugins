@@ -1,0 +1,11 @@
+{
+  "plugin_id": "sakuramedia_subtitlecat",
+  "display_name": "SakuraMedia SubtitleCat 中文字幕",
+  "version": "0.2.7",
+  "host_api_version": 18,
+  "settings_model": "SubtitleCatSettings",
+  "requires_python": ">=3.10,<3.11",
+  "author": "tinypinglite",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_subtitlecat.json"
+}

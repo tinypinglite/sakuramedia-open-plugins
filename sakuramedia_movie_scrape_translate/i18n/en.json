@@ -1,0 +1,20 @@
+{
+  "settings.translation_enabled.title": "Enable translation",
+  "settings.translation_enabled.description": "When disabled, raw Japanese text from DMM is saved. When enabled, titles and summaries are translated to Simplified Chinese (requires an API key below).",
+  "settings.api_key.title": "API key",
+  "settings.api_key.description": "Preconfigured for DeepSeek—create an API key (starts with sk-) on the DeepSeek platform and paste it here. Leave empty for keyless local services such as Ollama.",
+  "settings.base_url.title": "Translation service URL",
+  "settings.base_url.description": "Base URL of an OpenAI-compatible LLM service. Defaults to DeepSeek (https://api.deepseek.com); /v1/chat/completions or /v1/responses is appended automatically.",
+  "settings.model.title": "Translation model",
+  "settings.model.description": "Defaults to DeepSeek's fast, cost-effective deepseek-flash model. Change this to the target model ID if using another provider.",
+  "settings.reasoning_effort.title": "Reasoning effort",
+  "settings.reasoning_effort.description": "Controls thinking depth: none disables thinking (recommended for speed and cost; DeepSeek defaults to high if omitted), low/medium/high/max increase reasoning; choose auto to omit the parameter for unsupported endpoints. If never chosen and the URL is not DeepSeek, auto is used.",
+  "settings.api_type.title": "API type",
+  "settings.api_type.description": "Protocol format. Keep chat_completions for DeepSeek and most OpenAI-compatible services; choose responses only for Responses API endpoints.",
+  "settings.translation_timeout_seconds.title": "Translation timeout (seconds)",
+  "settings.translation_timeout_seconds.description": "Timeout in seconds for each LLM translation request (default: 60).",
+  "settings.request_timeout_seconds.title": "DMM request timeout (seconds)",
+  "settings.request_timeout_seconds.description": "Timeout in seconds for each DMM page fetch request (default: 20).",
+  "settings.request_interval_seconds.title": "DMM request interval (seconds)",
+  "settings.request_interval_seconds.description": "Minimum wait in seconds between DMM requests to avoid rate limiting (default: 1)."
+}

@@ -1,0 +1,20 @@
+{
+  "settings.translation_enabled.title": "启用翻译",
+  "settings.translation_enabled.description": "关闭时仅抓取并写回 DMM 日文原文；开启后将标题和简介翻译为简体中文（需填写下方 API 密钥）",
+  "settings.api_key.title": "API 密钥",
+  "settings.api_key.description": "默认使用 DeepSeek，请前往 DeepSeek 开放平台申请 API Key（以 sk- 开头）并填入此处；改用本地 Ollama 等免鉴权服务时可留空",
+  "settings.base_url.title": "翻译服务地址",
+  "settings.base_url.description": "OpenAI 兼容大模型服务的请求根地址，默认 DeepSeek 官方地址 https://api.deepseek.com（程序会自动拼接 /v1/chat/completions 或 /v1/responses，请勿填到具体接口路径）",
+  "settings.model.title": "翻译模型",
+  "settings.model.description": "默认使用 DeepSeek 高性价比模型 deepseek-flash；如更换其他服务商，请填写对应的模型 ID",
+  "settings.reasoning_effort.title": "思考强度",
+  "settings.reasoning_effort.description": "控制模型思考深度：none 为关闭思考（推荐，速度最快且最省额度；DeepSeek 不传时默认会开启 high 思考），low/medium/high/max 依次增强；若接口或旧模型不支持该参数请选 auto。未手动选择且服务地址不是 DeepSeek 时，按 auto 处理",
+  "settings.api_type.title": "API 类型",
+  "settings.api_type.description": "接口协议格式，DeepSeek 及绝大多数 OpenAI 兼容服务保持默认 chat_completions 即可；仅接入纯 Responses 接口时选 responses",
+  "settings.translation_timeout_seconds.title": "翻译超时（秒）",
+  "settings.translation_timeout_seconds.description": "单次调用大模型翻译的超时时间，默认 60 秒",
+  "settings.request_timeout_seconds.title": "DMM 请求超时（秒）",
+  "settings.request_timeout_seconds.description": "抓取 DMM 网页原文时的单次请求超时时间，默认 20 秒",
+  "settings.request_interval_seconds.title": "DMM 请求间隔（秒）",
+  "settings.request_interval_seconds.description": "两次抓取 DMM 页面之间的最小等待间隔，默认 1 秒，避免请求过快被限流"
+}
