@@ -10,7 +10,7 @@
     "zh-CN": "按番号从 JavDB 提供影片评论，支持分页和最新/最热排序；需要配置 JavDB 账号。",
     "en": "Provides JavDB movie reviews by movie number with pagination and latest/hottest sorting; requires a JavDB account."
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "host_api_version": 18,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
