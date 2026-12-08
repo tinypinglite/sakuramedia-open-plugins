@@ -1,0 +1,54 @@
+"""Load bundled plugin translations for static ``*_i18n`` fields."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any, Protocol
+
+from .plugin_paths import plugin_root
+
+_LOCALES = ("zh-CN", "en")
+_DIR = plugin_root() / "i18n"
+_logger = logging.getLogger(__name__)
+
+
+class Translator(Protocol):
+    """宿主 ``PluginI18n`` 的最小接口。"""
+
+    def t(self, key: str, default: str | None = None, **params: Any) -> str: ...
+
+
+def _load_catalog(path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        _logger.warning("plugin i18n catalog missing: %s", path)
+        return {}
+    except (OSError, json.JSONDecodeError):
+        _logger.exception("plugin i18n catalog invalid: %s", path)
+        return {}
+    if not isinstance(data, dict):
+        _logger.error("plugin i18n catalog root must be an object: %s", path)
+        return {}
+    return {
+        key: value
+        for key, value in data.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+_CATALOGS = {
+    locale: _load_catalog(_DIR / f"{locale}.json")
+    for locale in _LOCALES
+}
+
+
+def text_map(key: str) -> dict[str, str]:
+    """Return only the locales that actually define ``key``."""
+    return {
+        locale: _CATALOGS[locale][key]
+        for locale in _LOCALES
+        if key in _CATALOGS.get(locale, {})
+    }

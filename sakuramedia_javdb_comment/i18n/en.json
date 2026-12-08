@@ -1,0 +1,12 @@
+{
+  "manifest.display_name": "SakuraMedia JavDB Reviews",
+  "settings.host.title": "JavDB host",
+  "settings.host.description": "Hostname only, for example jdforrepam.com",
+  "settings.username.title": "Username",
+  "settings.password.title": "Password",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.max_retries.title": "Maximum retries",
+  "errors.auth_required": "JavDB login is required; configure the username and password in plugin settings",
+  "errors.auth_failed": "JavDB login failed: {detail}",
+  "errors.request_failed": "JavDB request failed: {detail}"
+}

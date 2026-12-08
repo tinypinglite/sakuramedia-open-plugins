@@ -8,6 +8,7 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 | --- | --- | --- |
 | 本地存储与 qBittorrent | `sakuramedia_local_provider` | 接入本地媒体目录，提供手动导入、qBittorrent 下载、后端代理播放、缩略图和片段。[说明](sakuramedia_local_provider/README.md) |
 | SakuraMedia 更多影片 | `sakuramedia_new_more_movies` | 匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展影片列表。[说明](sakuramedia_new_more_movies/README.md) |
+| SakuraMedia JavDB 评论 | `sakuramedia_javdb_comment` | 按番号从 JavDB 提供影片评论，支持分页与最新/最热排序；**此插件登录已失效，暂不可使用**，源码公开供参考或自行适配。[说明](sakuramedia_javdb_comment/README.md) |
 
 ## 安装
 

@@ -1,0 +1,12 @@
+{
+  "manifest.display_name": "SakuraMedia JavDB 评论",
+  "settings.host.title": "JavDB 主机",
+  "settings.host.description": "只填写域名，例如 jdforrepam.com",
+  "settings.username.title": "用户名",
+  "settings.password.title": "密码",
+  "settings.timeout_seconds.title": "请求超时（秒）",
+  "settings.max_retries.title": "最大重试次数",
+  "errors.auth_required": "JavDB 需要登录，请在插件设置中配置用户名和密码",
+  "errors.auth_failed": "JavDB 登录失败：{detail}",
+  "errors.request_failed": "JavDB 请求失败：{detail}"
+}

@@ -1,0 +1,1 @@
+"""JavDB metadata plugin tests."""
