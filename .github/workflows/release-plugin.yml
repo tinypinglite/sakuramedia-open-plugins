@@ -74,18 +74,26 @@ jobs:
       - name: Unpack zip and load-test in backend image
         env:
           PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
+          HOST_API_VERSION: ${{ needs.validate.outputs.host_api_version }}
           ZIP_NAME: ${{ needs.validate.outputs.plugin_id }}-${{ needs.validate.outputs.version }}.zip
         run: |
           set -euo pipefail
           plugin_dir="poc/plugins/$PLUGIN_ID"
           mkdir -p "$plugin_dir"
           unzip -q "dist/$ZIP_NAME" -d "$plugin_dir"
+          VERIFY_IMAGE="tinyping/sakuramediabe:latest"
+          # latest 镜像尚未包含新 Host API（如预发布阶段发 Host API 19 插件）时，回退到对应预发布验证镜像。
+          latest_api="$(docker run --rm --entrypoint python "$VERIFY_IMAGE" -c 'from src.plugins.contracts import HOST_API_VERSION; print(HOST_API_VERSION)' || echo 0)"
+          if [ "${latest_api:-0}" -lt "$HOST_API_VERSION" ] && [ "$HOST_API_VERSION" = "19" ]; then
+            VERIFY_IMAGE="tinyping/sakuramediabe:v0.17.2-beta.1"
+          fi
+          echo "Verifying $PLUGIN_ID (host_api=$HOST_API_VERSION) with $VERIFY_IMAGE"
           docker run --rm \
             -e PYTHONPATH=/app -w /app \
             --entrypoint python \
             -v "$PWD/poc:/poc" \
             -v "$PWD/.github/scripts/verify_plugin.py:/verify.py" \
-            tinyping/sakuramediabe:latest /verify.py "$PLUGIN_ID"
+            "$VERIFY_IMAGE" /verify.py "$PLUGIN_ID"
 
   publish:
     needs: [validate, package, verify]
