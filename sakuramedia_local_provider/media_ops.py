@@ -155,20 +155,21 @@ def generate_video_thumbnails(
         relative = f"thumbnail-{actual_offset}.webp"
         destination = workspace / relative
         reject_symlink_components(destination)
-        temporary = workspace / f".thumbnail-{secrets.token_hex(8)}.tmp"
         image = None
+        written = False
         try:
             image = frame.to_image()
             image.thumbnail(_THUMBNAIL_MAX_SIZE, Image.Resampling.LANCZOS)
+            # workspace 为单次隔离临时目录，直接落目标文件可省去每帧一次额外的 rename。
             image.save(
-                temporary,
+                destination,
                 format="WEBP",
                 quality=_THUMBNAIL_WEBP_QUALITY,
                 method=_THUMBNAIL_WEBP_METHOD,
             )
-            if not temporary.is_file() or temporary.stat().st_size == 0:
+            if not destination.is_file() or destination.stat().st_size == 0:
                 raise ValueError("empty thumbnail")
-            os.replace(temporary, destination)
+            written = True
             artifacts.append(ThumbnailArtifact(offset_seconds=actual_offset, relative_path=relative))
         except ProviderOperationError:
             raise
@@ -182,7 +183,8 @@ def generate_video_thumbnails(
         finally:
             if image is not None:
                 image.close()
-            temporary.unlink(missing_ok=True)
+            if not written:
+                destination.unlink(missing_ok=True)
 
     try:
         with av.open(str(source)) as container:
@@ -234,7 +236,7 @@ def generate_video_thumbnails(
                         media_id,
                         offset,
                     )
-                except Exception as exc:  # noqa: BLE001 - 单帧解码异常允许跳过继续
+                except Exception as exc:
                     failed_count += 1
                     logger.warning(
                         "Local thumbnail frame failed media_id=%s offset_seconds=%s detail=%s",

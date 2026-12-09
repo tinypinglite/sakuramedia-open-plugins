@@ -834,7 +834,7 @@ def test_stage_is_idempotent_and_layout_has_operation_version(
     provider.delete_media(media=_media(library, first.storage_ref["relative_path"]))
 
 
-def test_delete_after_commit_copies_then_only_deletes_source(tmp_path: Path) -> None:
+def test_delete_after_commit_hardlinks_then_only_deletes_source(tmp_path: Path) -> None:
     provider, _library, media_root, import_root = _provider(tmp_path)
     source_path = import_root / "video.mp4"
     source_path.write_bytes(b"source")
@@ -849,12 +849,41 @@ def test_delete_after_commit_copies_then_only_deletes_source(tmp_path: Path) -> 
     )
     target = media_root / "videos/delete-1/video.mp4"
     assert target.read_bytes() == source_path.read_bytes()
-    assert os.stat(target).st_ino != os.stat(source_path).st_ino
+    assert os.stat(target).st_ino == os.stat(source_path).st_ino
     provider.finalize_import(receipt=staged.receipt)
     provider.finalize_import(receipt=staged.receipt)
     assert not source_path.exists()
     assert target.exists()
+    assert target.read_bytes() == b"source"
     assert (media_root / "videos/delete-1").is_dir()
+
+
+def test_delete_after_commit_falls_back_to_copy_on_cross_device_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, _library, media_root, import_root = _provider(tmp_path)
+    source_path = import_root / "video.mp4"
+    source_path.write_bytes(b"cross-device-source")
+    source = provider.scan_import_source(
+        source_ref={"version": 1, "kind": "manual_local_path", "relative_path": "video.mp4"}
+    )[0]
+
+    def _raise_exdev(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", _raise_exdev)
+    staged = provider.stage_import_file(
+        source=source,
+        placement=ImportPlacement(relative_path="videos/video.mp4"),
+        source_disposition="delete_after_commit",
+        operation_key="delete-exdev",
+    )
+    target = media_root / "videos/delete-exdev/video.mp4"
+    assert target.read_bytes() == b"cross-device-source"
+    assert os.stat(target).st_ino != os.stat(source_path).st_ino
+    provider.finalize_import(receipt=staged.receipt)
+    assert not source_path.exists()
+    assert target.exists()
 
 
 def test_delete_after_commit_rejects_source_inside_media_root(tmp_path: Path) -> None:
@@ -1518,10 +1547,14 @@ def test_stage_cleans_partial_copy_and_abort_is_retryable(tmp_path: Path, monkey
         source_ref={"version": 1, "kind": "manual_local_path", "relative_path": "clip.mp4"}
     )[0]
 
+    def _raise_exdev(_source: Path, _destination: Path) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
     def interrupted_copy(_source: Path, destination: Path) -> None:
         destination.write_bytes(b"partial")
         raise OSError("interrupted")
 
+    monkeypatch.setattr(storage_module.os, "link", _raise_exdev)
     monkeypatch.setattr(storage_module.shutil, "copy2", interrupted_copy)
     with pytest.raises(ProviderOperationError):
         provider.stage_import_file(

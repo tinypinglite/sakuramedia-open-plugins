@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
+from starlette.responses import Response, StreamingResponse
+
 from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
@@ -39,7 +41,6 @@ from src.plugins.provider_protocol import (
     ThumbnailGeneration,
 )
 from src.service.playback import media_metadata_probe_service
-from starlette.responses import Response, StreamingResponse
 
 from .common import (
     DOWNLOAD_SOURCE_REF_KIND,
@@ -942,12 +943,9 @@ class LocalStorageProvider(TranslatedErrors):
             )
             self._write_journal(preparing.to_dict(), operation=op)
 
-            if source_disposition == "keep":
-                try:
-                    os.link(source_path, temporary)
-                except OSError:
-                    shutil.copy2(source_path, temporary)
-            else:
+            try:
+                os.link(source_path, temporary)
+            except OSError:
                 shutil.copy2(source_path, temporary)
 
             if temporary.stat().st_size != source_identity.size:
