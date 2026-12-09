@@ -1,0 +1,12 @@
+{
+  "plugin_id": "sakuramedia_guangyapan_provider",
+  "display_name": "光鸭云盘",
+  "version": "0.1.7",
+  "host_api_version": 19,
+  "settings_model": "GuangyapanProviderSettings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_guangyapan_provider.json"
+}

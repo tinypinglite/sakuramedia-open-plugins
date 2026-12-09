@@ -55,8 +55,9 @@ def main() -> int:
         fail(
             f"manifest version {manifest.get('version')!r} != tag version {version!r}"
         )
-    if manifest.get("host_api_version") != 18:
-        fail("host_api_version must be 18")
+    host_api_version = manifest.get("host_api_version")
+    if host_api_version not in (18, 19):
+        fail("host_api_version must be 18 or 19")
     if manifest.get("requires_python") != ">=3.10,<3.11":
         fail("requires_python must be >=3.10,<3.11")
 
@@ -84,7 +85,7 @@ def main() -> int:
         "version": version,
         "tag": args.tag,
         "display_name": str(manifest.get("display_name", plugin_id)),
-        "host_api_version": "18",
+        "host_api_version": str(host_api_version),
     }
     for key, value in outputs.items():
         print(f"{key}={value}")

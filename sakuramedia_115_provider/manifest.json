@@ -1,0 +1,12 @@
+{
+  "plugin_id": "sakuramedia_115_provider",
+  "display_name": "115 网盘",
+  "version": "0.3.9",
+  "host_api_version": 19,
+  "settings_model": "Cloud115ProviderSettings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_115_provider.json"
+}

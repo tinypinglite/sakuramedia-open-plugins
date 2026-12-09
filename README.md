@@ -7,6 +7,8 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 | 插件 | plugin_id | 说明 |
 | --- | --- | --- |
 | 本地存储与 qBittorrent | `sakuramedia_local_provider` | 接入本地媒体目录，提供手动导入、qBittorrent 下载、后端代理播放、缩略图和片段。[说明](sakuramedia_local_provider/README.md) |
+| 115 网盘 | `sakuramedia_115_provider` | 接入 115 网盘媒体库，提供文件浏览、影片导入、115 离线下载、播放、缩略图和片段。[说明](sakuramedia_115_provider/README.md) |
+| 光鸭云盘 | `sakuramedia_guangyapan_provider` | 接入光鸭云盘媒体库，提供文件浏览、影片导入、云添加下载、播放、缩略图和片段。[说明](sakuramedia_guangyapan_provider/README.md) |
 | SakuraMedia 更多影片 | `sakuramedia_new_more_movies` | 匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展影片列表。[说明](sakuramedia_new_more_movies/README.md) |
 | SakuraMedia JavDB 评论 | `sakuramedia_javdb_comment` | 按番号从 JavDB 提供影片评论，支持分页与最新/最热排序；**此插件登录已失效，暂不可使用**，源码公开供参考或自行适配。[说明](sakuramedia_javdb_comment/README.md) |
 | 按时长/番号特征/标签判定合集影片 | `sakuramedia_judge_collecttion_movie` | 按影片时长、番号前后缀特征与关联标签自动标记合集影片，不覆盖 App 内的手动判定。[说明](sakuramedia_judge_collecttion_movie/README.md) |
