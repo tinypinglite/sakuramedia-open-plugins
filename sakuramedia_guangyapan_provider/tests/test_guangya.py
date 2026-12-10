@@ -8,11 +8,13 @@ import httpx
 import pytest
 
 from sakuramedia_guangyapan_provider.exceptions import (
+    GuangyapanCloudFileViolation,
     GuangyapanCloudResourceNotFound,
     GuangyapanCloudUrlUnsupported,
 )
 from sakuramedia_guangyapan_provider.guangya import (
     CLOUD_BT_NOT_FOUND_CODE,
+    CLOUD_FILE_VIOLATION_CODE,
     CLOUD_TASK_STATUSES,
     CLOUD_URL_ERROR_CODE,
     DUPLICATE_DIR_CODE,
@@ -49,7 +51,9 @@ def test_create_dir_returns_existing_directory_on_159(client_factory) -> None:
         )
 
     client = client_factory(handler)
-    assert client.create_dir("videos", "1", fail_if_name_exist=True)["fileId"] == "42"
+    created = client.create_dir("videos", "1", fail_if_name_exist=True)
+    assert created["fileId"] == "42"
+    assert created["already_exists"] is True
     client.close()
 
 
@@ -200,4 +204,24 @@ def test_cloud_create_task_maps_354_and_157_to_quota_and_space_errors(client_fac
         client.cloud_create_task("magnet:?xt=urn:btih:" + "A" * 40, parent_id="42")
     with pytest.raises(GuangyapanSpaceFullError):
         client.cloud_create_task("magnet:?xt=urn:btih:" + "A" * 40, parent_id="42")
+    client.close()
+
+
+def test_cloud_create_task_passes_file_indexes_and_maps_353(client_factory) -> None:
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(200, json={"msg": "success", "data": {"taskId": "t1"}})
+        return httpx.Response(200, json={"code": CLOUD_FILE_VIOLATION_CODE, "msg": "文件违规"})
+
+    client = client_factory(handler)
+    magnet = "magnet:?xt=urn:btih:" + "A" * 40
+    payload = client.cloud_create_task(magnet, parent_id="42", file_indexes=[63])
+    assert payload["taskId"] == "t1"
+    assert bodies[0] == {"url": magnet, "parentId": "42", "fileIndexes": [63]}
+
+    with pytest.raises(GuangyapanCloudFileViolation):
+        client.cloud_create_task(magnet, parent_id="42")
     client.close()

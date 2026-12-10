@@ -1,7 +1,7 @@
 {
   "plugin_id": "sakuramedia_guangyapan_provider",
   "display_name": "光鸭云盘",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "host_api_version": 19,
   "settings_model": "GuangyapanProviderSettings",
   "requires_python": ">=3.10,<3.11",

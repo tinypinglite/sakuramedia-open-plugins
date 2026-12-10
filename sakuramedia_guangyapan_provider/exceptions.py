@@ -33,6 +33,10 @@ class GuangyapanCloudResourceNotFound(GuangyapanError):
     """云添加被平台拒绝：它的 BT 网络里找不到这个资源（code 352）。"""
 
 
+class GuangyapanCloudFileViolation(GuangyapanError):
+    """云添加被平台拒绝：文件违规（code 353）。"""
+
+
 class GuangyapanCloudUrlUnsupported(GuangyapanError):
     """云添加被平台拒绝：链接形态不受支持（code 350）。"""
 

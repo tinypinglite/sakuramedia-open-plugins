@@ -22,7 +22,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
@@ -43,6 +43,7 @@ from src.plugins.provider_protocol import (
 
 from .exceptions import (
     GuangyapanAuthError,
+    GuangyapanCloudFileViolation,
     GuangyapanCloudQuotaExceeded,
     GuangyapanCloudResourceNotFound,
     GuangyapanCloudUrlUnsupported,
@@ -68,6 +69,12 @@ _MAX_DIR_NAME_LENGTH = 120
 _BTIH_RE = re.compile(r"urn:btih:([A-Za-z0-9]+)", re.IGNORECASE)
 _UNSAFE_NAME_CHARS = re.compile(r'[\\/:*?"<>|]')
 _HASH_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<suffix>[0-9a-f]{6})$")
+_VIDEO_SUFFIXES = frozenset(
+    {
+        ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg",
+        ".mpg", ".mts", ".rm", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
+    }
+)
 # 0 排队中 / 1 进行中 / 2 已完成 / 3 已失败 / 4 已取消 / 5 部分已完成（Web 包硬编码，实测一致）
 _STATUS_TO_STATE: dict[int, str] = {
     0: "queued",
@@ -116,6 +123,12 @@ def _cloud_error(operation: str, exc: GuangyapanError) -> ProviderOperationError
             operation,
             "source_not_found",
             "光鸭在自己的 BT 网络里找不到这个资源（冷门种子或没有做种）",
+        )
+    if isinstance(exc, GuangyapanCloudFileViolation):
+        return _error(
+            operation,
+            "source_blacklisted",
+            "光鸭判定该资源违规，已拒绝离线下载",
         )
     if isinstance(exc, GuangyapanCloudUrlUnsupported):
         return _error(operation, "unsupported", "光鸭不接受这个下载链接")
@@ -314,6 +327,49 @@ def _progress_of(item: JsonObject) -> float:
     return min(1.0, max(0.0, float(value) / 100.0))
 
 
+def _is_video_entry(item: JsonObject) -> bool:
+    if item.get("fileType") == 2:
+        return True
+    return PurePosixPath(str(item.get("fileName") or "")).suffix.lower() in _VIDEO_SUFFIXES
+
+
+def _collect_bt_file_indexes(entries: object, result: list[int]) -> None:
+    if not isinstance(entries, list):
+        return
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("isDir"):
+            _collect_bt_file_indexes(entry.get("subfiles"), result)
+            continue
+        raw_index = entry.get("fileIndex")
+        # protobuf JSON 省略默认值 0，与光鸭 Web 端一致回落为 0。
+        index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else 0
+        result.append(index)
+
+
+def _selected_bt_file_indexes(info: dict[str, Any]) -> tuple[int, ...] | None:
+    """按光鸭 Web 端同一规则剔除 excludeIndices 里的广告/垃圾文件；无排除或全被排除时不传。"""
+    raw_excluded = info.get("excludeIndices")
+    if not isinstance(raw_excluded, list) or not raw_excluded:
+        return None
+    excluded = {
+        value
+        for value in raw_excluded
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
+    if not excluded:
+        return None
+    all_indexes: list[int] = []
+    _collect_bt_file_indexes(info.get("subfiles"), all_indexes)
+    if not all_indexes:
+        return None
+    selected = tuple(dict.fromkeys(index for index in all_indexes if index not in excluded))
+    if not selected or len(selected) >= len(dict.fromkeys(all_indexes)):
+        return None
+    return selected
+
+
 class GuangyapanOfflineDownloadComponent:
     """下载组件边界：没有额外配置字段（配置都在媒体库上）。"""
 
@@ -420,7 +476,7 @@ class GuangyapanOfflineDownloadProvider:
         display_name = _safe_dir_name(submission.display_name)
 
         with self._client_factory(self._refresh_token) as client:
-            submit_uri, info_hash, file_name, file_size = self._resolve_source(
+            submit_uri, info_hash, file_name, file_size, file_indexes = self._resolve_source(
                 client, source_uri, source_kind
             )
             resource_key = (submission.resource_key or "").strip()
@@ -450,10 +506,26 @@ class GuangyapanOfflineDownloadProvider:
             directory_name = (
                 display_name or _safe_dir_name(file_name) or _safe_dir_name(journal_key)
             )
+            directory_id = ""
+            directory_created = False
             try:
-                directory_id = self._ensure_task_directory(client, directory_name)
-                created = client.cloud_create_task(submit_uri, parent_id=directory_id)
+                directory_id, directory_created = self._ensure_task_directory(
+                    client, directory_name
+                )
+                created = (
+                    client.cloud_create_task(
+                        submit_uri, parent_id=directory_id, file_indexes=file_indexes
+                    )
+                    if file_indexes
+                    else client.cloud_create_task(submit_uri, parent_id=directory_id)
+                )
             except GuangyapanError as exc:
+                if (
+                    directory_created
+                    and directory_id
+                    and not isinstance(exc, (GuangyapanAuthError, GuangyapanRateLimitError))
+                ):
+                    self._cleanup_unused_task_directory(client, directory_id)
                 logger.warning(
                     "光鸭下载任务提交失败 library_id={} source_kind={} error_type={} reason={}",
                     self.library.library_id,
@@ -464,6 +536,8 @@ class GuangyapanOfflineDownloadProvider:
                 raise _cloud_error("submit_download", exc) from exc
             task_id = str(created.get("taskId") or "")
             if not task_id:
+                if directory_created and directory_id:
+                    self._cleanup_unused_task_directory(client, directory_id)
                 raise _error("submit_download", "unavailable", "光鸭未返回云添加任务 ID", retryable=True)
             remote_id = info_hash or task_id
             record: dict[str, Any] = {
@@ -492,8 +566,8 @@ class GuangyapanOfflineDownloadProvider:
 
     def _resolve_source(
         self, client: GuangyapanClient, source_uri: str, source_kind: str
-    ) -> tuple[str, str | None, str, int]:
-        """把 source_uri 归一成提交 URI、BT hash 和文件信息。"""
+    ) -> tuple[str, str | None, str, int, tuple[int, ...] | None]:
+        """把 source_uri 归一成提交 URI、BT hash、文件信息与待下子文件索引。"""
         try:
             if source_kind not in {"magnet", "torrent", "ed2k", "http"}:
                 raise ValueError("invalid source kind")
@@ -516,14 +590,13 @@ class GuangyapanOfflineDownloadProvider:
                 name = str(info.get("fileName") or info.get("name") or name)
                 raw_size = info.get("fileSize") or info.get("size") or size
                 file_size = int(raw_size) if isinstance(raw_size, (int, float)) else 0
-                return source_uri, None, name, file_size
+                return source_uri, None, name, file_size, None
             kind, payload = _fetch_torrent(source_uri)
             if kind == "magnet":
                 info_hash = _info_hash_of_magnet(str(payload))
                 return self._from_bt_res_info(client, _magnet_of_info_hash(info_hash), info_hash)
             data = client.cloud_resolve_torrent(payload)
-            magnet, info_hash, file_name, file_size = self._bt_tuple(data)
-            return magnet, info_hash, file_name, file_size
+            return self._bt_tuple(data)
         except ValueError as exc:
             raise _error("submit_download", "invalid_config", "下载链接无效") from exc
         except GuangyapanError as exc:
@@ -537,14 +610,18 @@ class GuangyapanOfflineDownloadProvider:
 
     def _from_bt_res_info(
         self, client: GuangyapanClient, magnet: str, info_hash: str
-    ) -> tuple[str, str, str, int]:
-        """magnet 形态：先让平台确认资源可用（找不到会抛 352），顺便拿文件名/大小。"""
+    ) -> tuple[str, str, str, int, tuple[int, ...] | None]:
+        """magnet 形态：先让平台确认资源可用（找不到会抛 352），顺便拿文件名/大小/子文件索引。"""
         data = client.cloud_resolve(magnet)
-        _magnet, _hash, file_name, file_size = self._bt_tuple(data, fallback_hash=info_hash)
-        return magnet, info_hash, file_name, file_size
+        _magnet, _hash, file_name, file_size, file_indexes = self._bt_tuple(
+            data, fallback_hash=info_hash
+        )
+        return magnet, info_hash, file_name, file_size, file_indexes
 
     @staticmethod
-    def _bt_tuple(data: dict[str, Any], *, fallback_hash: str = "") -> tuple[str, str, str, int]:
+    def _bt_tuple(
+        data: dict[str, Any], *, fallback_hash: str = ""
+    ) -> tuple[str, str, str, int, tuple[int, ...] | None]:
         info = data.get("btResInfo")
         info = info if isinstance(info, dict) else {}
         info_hash = str(info.get("infoHash") or fallback_hash)
@@ -560,16 +637,29 @@ class GuangyapanOfflineDownloadProvider:
             info_hash,
             str(info.get("fileName") or ""),
             int(file_size) if isinstance(file_size, (int, float)) else 0,
+            _selected_bt_file_indexes(info),
         )
 
-    def _ensure_task_directory(self, client: GuangyapanClient, name: str) -> str:
+    def _ensure_task_directory(self, client: GuangyapanClient, name: str) -> tuple[str, bool]:
         data = client.create_dir(name, self._downloads_root_id, fail_if_name_exist=True)
         directory_id = str(data.get("fileId") or "").strip()
         if not directory_id or directory_id == self._downloads_root_id.strip():
             raise _error(
                 "submit_download", "unavailable", "光鸭未返回有效下载目录 ID", retryable=True
             )
-        return directory_id
+        return directory_id, not bool(data.get("already_exists"))
+
+    def _cleanup_unused_task_directory(self, client: GuangyapanClient, directory_id: str) -> None:
+        try:
+            client.delete_files_permanently([directory_id])
+        except GuangyapanError as exc:
+            logger.warning(
+                "光鸭失败任务空目录清理失败 library_id={} dir_id={} error_type={} reason={}",
+                self.library.library_id,
+                directory_id,
+                type(exc).__name__,
+                safe_error_message(exc),
+            )
 
     # ---------------------------------------------------------------- 列表
 
@@ -687,7 +777,11 @@ class GuangyapanOfflineDownloadProvider:
         ]
         if not files:
             return False
-        return all(int(item.get("fileSize") or 0) > 0 for item in files)
+        # 种子常夹带 0 字节广告 .txt/.url，只要目录内视频文件全部非 0 字节即可判定就绪。
+        videos = [item for item in files if _is_video_entry(item)]
+        if videos:
+            return all(int(item.get("fileSize") or 0) > 0 for item in videos)
+        return any(int(item.get("fileSize") or 0) > 0 for item in files)
 
     def _task_of(
         self,

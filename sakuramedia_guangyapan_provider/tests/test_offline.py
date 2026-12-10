@@ -7,7 +7,10 @@ from typing import Any
 
 import pytest
 
-from sakuramedia_guangyapan_provider.exceptions import GuangyapanCloudResourceNotFound
+from sakuramedia_guangyapan_provider.exceptions import (
+    GuangyapanCloudFileViolation,
+    GuangyapanCloudResourceNotFound,
+)
 from sakuramedia_guangyapan_provider.offline import (
     GuangyapanOfflineDownloadComponent,
     GuangyapanOfflineDownloadProvider,
@@ -89,7 +92,7 @@ class FakeClient:
     def create_dir(self, name: str, parent_id: str = "", *, fail_if_name_exist: bool = False):
         for item in self.tree.get(parent_id, []):
             if item["resType"] == 2 and item["fileName"] == name:
-                return {"fileId": item["fileId"]}
+                return {"fileId": item["fileId"], "already_exists": True}
         self._next_id += 1
         file_id = str(self._next_id)
         self.tree.setdefault(parent_id, []).append(
@@ -97,7 +100,7 @@ class FakeClient:
         )
         return {"fileId": file_id}
 
-    def add_file(self, parent_id: str, *, name: str, size: int) -> None:
+    def add_file(self, parent_id: str, *, name: str, size: int | None) -> None:
         self._next_id += 1
         self.tree.setdefault(parent_id, []).append(
             {"fileId": str(self._next_id), "fileName": name, "resType": 1, "fileSize": size}
@@ -118,10 +121,20 @@ class FakeClient:
         self.uploaded_torrents.append(payload)
         return {"btResInfo": dict(self.bt_res_info)}
 
-    def cloud_create_task(self, url: str, *, parent_id: str = "", new_name: str | None = None):
+    def cloud_create_task(
+        self,
+        url: str,
+        *,
+        parent_id: str = "",
+        new_name: str | None = None,
+        file_indexes: tuple[int, ...] | None = None,
+    ):
         self._next_task += 1
         task_id = f"task-{self._next_task}"
-        self.created_tasks.append({"url": url, "parent_id": parent_id, "new_name": new_name})
+        entry: dict[str, Any] = {"url": url, "parent_id": parent_id, "new_name": new_name}
+        if file_indexes is not None:
+            entry["file_indexes"] = list(file_indexes)
+        self.created_tasks.append(entry)
         return {"taskId": task_id}
 
     def cloud_tasks(self, *, task_ids: list[str] | None = None, **_kwargs) -> dict[str, Any]:
@@ -646,3 +659,106 @@ def test_submit_maps_cloud_create_task_quota_space_and_rate_limit_errors(
         )
     assert rate_err.value.code == "unavailable"
     assert rate_err.value.retryable is True
+
+
+def test_submit_magnet_filters_excluded_bt_subfiles(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.bt_res_info = {
+        "infoHash": HASH_A,
+        "fileName": "MIDD-235_LTX",
+        "fileSize": 6553141360,
+        "subfiles": [
+            {
+                "fileName": "ads",
+                "isDir": True,
+                "subfiles": [
+                    {"fileName": "ad0.htm", "fileSize": 100},
+                    {"fileName": "ad1.mp4", "fileIndex": 1, "fileSize": 200},
+                ],
+            },
+            {"fileName": "MIDD-235_LTX.mp4", "fileIndex": 63, "fileSize": 6553141360},
+        ],
+        "excludeIndices": [0, 1],
+    }
+    provider = _provider(tmp_path, client)
+
+    provider.submit(
+        submission=DownloadSubmission(
+            source_uri=f"magnet:?xt=urn:btih:{HASH_A}", display_name="MIDD-235"
+        )
+    )
+
+    assert client.created_tasks[0]["file_indexes"] == [63]
+
+    # 如果所有子文件都被排除，不传空 fileIndexes，回退由服务端处理。
+    client.bt_res_info = {
+        "infoHash": HASH_B,
+        "fileName": "ALL-EXCLUDED",
+        "fileSize": 100,
+        "subfiles": [{"fileName": "ad0.htm", "fileSize": 100}],
+        "excludeIndices": [0],
+    }
+    provider.submit(
+        submission=DownloadSubmission(
+            source_uri=f"magnet:?xt=urn:btih:{HASH_B}", display_name="ALL-EXCLUDED"
+        )
+    )
+
+    assert "file_indexes" not in client.created_tasks[1]
+
+
+def test_submit_maps_file_violation_to_source_blacklisted_and_cleans_only_new_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeClient()
+    client.bt_res_info = {"infoHash": HASH_A, "fileName": "a.mkv", "fileSize": 9}
+    provider = _provider(tmp_path, client)
+
+    def raise_violation(*_args, **_kwargs):
+        raise GuangyapanCloudFileViolation("文件违规")
+
+    monkeypatch.setattr(client, "cloud_create_task", raise_violation)
+
+    with pytest.raises(ProviderOperationError) as err:
+        provider.submit(
+            submission=DownloadSubmission(
+                source_uri=f"magnet:?xt=urn:btih:{HASH_A}", display_name="MIDD-235"
+            )
+        )
+    assert err.value.code == "source_blacklisted"
+    assert err.value.retryable is False
+    # 新建空目录应被清理，不留孤儿目录。
+    assert client.tree[DOWNLOADS_ROOT] == []
+    assert len(client.permanent_deletes) == 2
+
+    # 已存在的同名目录不能被误删。
+    existing_dir = client.create_dir("EXISTING-DIR", DOWNLOADS_ROOT)
+    client.permanent_deletes.clear()
+    client.bt_res_info = {"infoHash": HASH_B, "fileName": "b.mkv", "fileSize": 9}
+    with pytest.raises(ProviderOperationError) as existing_err:
+        provider.submit(
+            submission=DownloadSubmission(
+                source_uri=f"magnet:?xt=urn:btih:{HASH_B}", display_name="EXISTING-DIR"
+            )
+        )
+    assert existing_err.value.code == "source_blacklisted"
+    assert [item["fileId"] for item in client.tree[DOWNLOADS_ROOT]] == [existing_dir["fileId"]]
+    assert client.permanent_deletes == []
+
+
+def test_list_tasks_ignores_zero_byte_non_video_files(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.bt_res_info = {"infoHash": HASH_A, "fileName": "FC2-2709112", "fileSize": 3000}
+    provider = _provider(tmp_path, client)
+    provider.submit(
+        submission=DownloadSubmission(
+            source_uri=f"magnet:?xt=urn:btih:{HASH_A}", display_name="FC2-2709112"
+        )
+    )
+    root_id = client.created_tasks[0]["parent_id"]
+    child = client.create_dir("sub", root_id)
+    client.add_file(child["fileId"], name="movie.mp4", size=3000)
+    client.add_file(child["fileId"], name="promo.txt", size=None)
+    client.tasks = [{"taskId": "task-2", "fileName": "FC2-2709112", "status": 2}]
+
+    assert provider.list_tasks()[0].state == "completed"

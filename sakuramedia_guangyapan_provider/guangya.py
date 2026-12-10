@@ -17,13 +17,14 @@ import os
 import random
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import httpx
 
 from .exceptions import (
     GuangyapanAuthError,
+    GuangyapanCloudFileViolation,
     GuangyapanCloudQuotaExceeded,
     GuangyapanCloudResourceNotFound,
     GuangyapanCloudUrlUnsupported,
@@ -59,6 +60,8 @@ DELETE_BATCH_LIMIT = 500
 CLOUD_URL_ERROR_CODE = 350
 # 云添加：平台的 BT 网络里找不到这个资源（合成种子/无人做种实测得到它，与协议能力无关）
 CLOUD_BT_NOT_FOUND_CODE = 352
+# 云添加：文件违规（官方 Web 包：errCode === 353）
+CLOUD_FILE_VIOLATION_CODE = 353
 # 云添加：今日云添加次数已达上限（官方 Web 包：CLOUD_ADD_COUNT_LIMIT）
 CLOUD_COUNT_LIMIT_CODE = 354
 # 云添加：云盘空间不足（官方 Web 包：CLOUD_ADD_SPACE_LIMIT）
@@ -382,7 +385,7 @@ class GuangyapanClient:
         if payload.get("code") == DUPLICATE_DIR_CODE:
             data = payload.get("data")
             if isinstance(data, dict) and data.get("fileId"):
-                return data
+                return {**data, "already_exists": True}
             raise GuangyapanRequestError("光鸭同名目录已存在但未返回目录 ID")
         return data_of(payload)
 
@@ -525,7 +528,12 @@ class GuangyapanClient:
         )
 
     def cloud_create_task(
-        self, url: str, *, parent_id: str = "", new_name: str | None = None
+        self,
+        url: str,
+        *,
+        parent_id: str = "",
+        new_name: str | None = None,
+        file_indexes: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         """建云添加任务；落地位置就是 `parent_id` 目录。
 
@@ -534,6 +542,8 @@ class GuangyapanClient:
         body: dict[str, Any] = {"url": url, "parentId": parent_id}
         if new_name:
             body["newName"] = new_name
+        if file_indexes:
+            body["fileIndexes"] = list(file_indexes)
         return self._cloud_call("/cloudcollection/v1/create_task", body)
 
     def cloud_tasks(
@@ -615,6 +625,7 @@ class GuangyapanClient:
             allow_codes=(
                 CLOUD_URL_ERROR_CODE,
                 CLOUD_BT_NOT_FOUND_CODE,
+                CLOUD_FILE_VIOLATION_CODE,
                 CLOUD_COUNT_LIMIT_CODE,
                 CLOUD_SPACE_LIMIT_CODE,
             ),
@@ -622,6 +633,8 @@ class GuangyapanClient:
         code = payload.get("code")
         if code == CLOUD_BT_NOT_FOUND_CODE:
             raise GuangyapanCloudResourceNotFound("光鸭的 BT 网络里找不到这个资源")
+        if code == CLOUD_FILE_VIOLATION_CODE:
+            raise GuangyapanCloudFileViolation("光鸭判定该资源违规")
         if code == CLOUD_URL_ERROR_CODE:
             raise GuangyapanCloudUrlUnsupported("光鸭不接受这个链接")
         if code == CLOUD_COUNT_LIMIT_CODE:
