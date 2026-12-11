@@ -86,7 +86,7 @@ LIBRARY_CONFIG_FIELDS = (
         input="path",
         required=True,
         description=(
-            "导入媒体的目标目录，必须是光鸭云盘里**已经存在**的绝对路径；"
+            "导入媒体的目标目录，可点击选择目录或填写光鸭云盘里已存在的绝对路径；"
             "插件不会替你新建目录，找不到会在保存时报错。"
         ),
         hint="例如 /sakuramedia-media",
@@ -97,7 +97,7 @@ LIBRARY_CONFIG_FIELDS = (
         input="path",
         required=False,
         description=(
-            "云添加（离线下载）任务的落地目录，必须是光鸭云盘里**已经存在**的绝对路径；"
+            "云添加（离线下载）任务的落地目录，可点击选择目录或填写光鸭云盘里已存在的绝对路径；"
             "插件不会替你新建目录。留空表示不用下载任务，填写后才能在「下载器」里使用本库。"
         ),
         hint="例如 /sakuramedia-downloads",

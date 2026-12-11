@@ -1,7 +1,7 @@
 {
   "manifest.display_name": "Local Storage & qBittorrent",
   "settings.media_root_path.label": "Media library path",
-  "settings.media_root_path.description": "Final destination directory for imported media files; use an absolute path",
+  "settings.media_root_path.description": "Final destination directory for imported media files; pick a directory or enter an absolute path.",
   "settings.media_root_path.hint": "e.g. /mnt/media",
   "settings.manual_import_root_path.label": "Manual import root",
   "settings.manual_import_root_path.description": "Directory used to browse and import local files by hand; for importing existing media.",

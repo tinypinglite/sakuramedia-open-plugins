@@ -104,7 +104,7 @@ LIBRARY_CONFIG_FIELDS = (
         label="115 媒体目录",
         input="path",
         required=True,
-        description="导入媒体的目标目录，填 115 绝对路径。",
+        description="导入媒体的目标目录，可点击选择目录或填写 115 绝对路径。",
         hint="例如 /媒体/电影",
     ),
     ConfigField(
@@ -112,7 +112,7 @@ LIBRARY_CONFIG_FIELDS = (
         label="115 离线下载目录",
         input="path",
         required=True,
-        description="115 离线任务的保存目录，填 115 绝对路径。",
+        description="115 离线任务的保存目录，可点击选择目录或填写 115 绝对路径。",
         hint="例如 /下载/视频",
     ),
     ConfigField(

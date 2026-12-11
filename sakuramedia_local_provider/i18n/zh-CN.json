@@ -1,7 +1,7 @@
 {
   "manifest.display_name": "本地存储与 qBittorrent",
   "settings.media_root_path.label": "媒体库路径",
-  "settings.media_root_path.description": "媒体文件导入后的最终存放目录,填绝对路径",
+  "settings.media_root_path.description": "媒体文件导入后的最终存放目录，可点击选择目录或填写绝对路径。",
   "settings.media_root_path.hint": "例如: /mnt/media",
   "settings.manual_import_root_path.label": "手动导入根目录",
   "settings.manual_import_root_path.description": "手动浏览和导入本地文件时使用的目录；用于导入已有媒体。",
