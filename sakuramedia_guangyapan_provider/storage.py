@@ -28,11 +28,13 @@ from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
     ClipArtifact,
+    ContentHashKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
     JsonObject,
     LibraryHandle,
+    MediaContentHashes,
     MediaHandle,
     MediaTransferSource,
     MediaTransferSourceInfo,
@@ -153,6 +155,12 @@ def _valid_source_hash(value: object, length: int) -> str | None:
     return None
 
 
+def _extract_detail_hashes(detail: JsonObject) -> tuple[str | None, str | None]:
+    md5 = _valid_source_hash(detail.get("md5"), 32)
+    gcid = _valid_source_hash(detail.get("gcid"), 40)
+    return (md5.lower() if md5 else None, gcid.upper() if gcid else None)
+
+
 def _is_importable(item: JsonObject) -> bool:
     suffix = PurePosixPath(str(item.get("fileName") or "")).suffix.lower()
     return _is_video(item) or suffix in _SUBTITLE_SUFFIXES
@@ -247,19 +255,21 @@ class _GuangyapanTransferSource:
         provider: GuangyapanStorageProvider,
         media: MediaHandle,
         file_id: str,
+        fallback_md5: str | None = None,
+        fallback_gcid: str | None = None,
     ) -> None:
         self._provider = provider
         self._media = media
         self.file_id = file_id
+        media_md5 = _valid_source_hash(getattr(media, "content_md5", None), 32)
+        media_sha1 = _valid_source_hash(getattr(media, "content_sha1", None), 40)
+        media_gcid = _valid_source_hash(getattr(media, "content_gcid", None), 40)
         self.info = MediaTransferSourceInfo(
             file_name=media.file_name,
             size_bytes=media.file_size_bytes,
-            content_md5=_valid_source_hash(
-                getattr(media, "content_md5", None), 32
-            ),
-            content_sha1=_valid_source_hash(
-                getattr(media, "content_sha1", None), 40
-            ),
+            content_md5=media_md5 or fallback_md5,
+            content_sha1=media_sha1,
+            content_gcid=media_gcid or fallback_gcid,
         )
 
     def open_reader(self) -> GuangyapanRangeReader:
@@ -275,6 +285,7 @@ class _GuangyapanTransferSource:
 
 
 class GuangyapanStorageProvider:
+    supported_content_hashes: frozenset[ContentHashKind] = frozenset({"md5", "gcid"})
     def __init__(
         self,
         *,
@@ -616,6 +627,7 @@ class GuangyapanStorageProvider:
             source_disposition=source_disposition,
         )
 
+        detail: JsonObject | None = None
         try:
             operation_dir_id, target_name, placement_parent_id = (
                 self._ensure_placement_directory(placement, operation_key=operation_key)
@@ -628,7 +640,7 @@ class GuangyapanStorageProvider:
                     source=source,
                 )
             else:
-                file_id = self._move_into(
+                file_id, detail = self._move_into(
                     source_id,
                     operation_dir_id,
                     target_name,
@@ -637,6 +649,22 @@ class GuangyapanStorageProvider:
         except GuangyapanError as exc:
             self._log_failure("stage_import_file", exc, source_id)
             raise _cloud_error("stage_import_file", exc) from exc
+
+        if detail is None:
+            try:
+                detail = self._client.file_detail(file_id)
+            except GuangyapanError as exc:
+                logger.info(
+                    "光鸭导入后内容哈希详情读取跳过 library_id={} file_id={} reason={}",
+                    self.library.library_id,
+                    file_id,
+                    safe_error_message(exc),
+                )
+                detail = {}
+        content_md5, content_gcid = _extract_detail_hashes(detail or {})
+        if content_gcid is None:
+            fallback_gcid = _valid_source_hash(source.source_ref.get("gcid"), 40)
+            content_gcid = fallback_gcid.upper() if fallback_gcid else None
 
         probed = self._probe_or_empty(file_id, size_bytes=int(source.size_bytes))
         record = {
@@ -675,6 +703,8 @@ class GuangyapanStorageProvider:
             duration_seconds=probed.get("duration_seconds") or None,
             video_info=probed.get("video_info") or None,
             resolution=probed.get("resolution") or None,
+            content_md5=content_md5,
+            content_gcid=content_gcid,
         )
 
     def _source_parent_id(self, source: ImportFile, *, file_id: str) -> str:
@@ -809,29 +839,29 @@ class GuangyapanStorageProvider:
         target_name: str,
         *,
         source: ImportFile,
-    ) -> str:
+    ) -> tuple[str, JsonObject]:
         detail = self._client.file_detail(source_id)
         if not detail or detail.get("resType") == 2:
             raise GuangyapanNotFoundError("光鸭导入源文件不存在")
         if detail.get("parentId") == operation_dir_id:
-            self._verify_staged_file(
+            verified = self._verify_staged_file(
                 source_id,
                 expected_parent_id=operation_dir_id,
                 expected_name=target_name,
                 expected_size=int(source.size_bytes),
                 source_gcid=str(source.source_ref.get("gcid") or ""),
             )
-            return source_id
+            return source_id, verified
         task_id = self._client.move_files([source_id], operation_dir_id)
         self._client.wait_task(task_id)
-        self._verify_staged_file(
+        verified = self._verify_staged_file(
             source_id,
             expected_parent_id=operation_dir_id,
             expected_name=target_name,
             expected_size=int(source.size_bytes),
             source_gcid=str(source.source_ref.get("gcid") or ""),
         )
-        return source_id
+        return source_id, verified
 
     def _matching_import_files(
         self,
@@ -861,7 +891,7 @@ class GuangyapanStorageProvider:
         expected_name: str,
         expected_size: int,
         source_gcid: str,
-    ) -> None:
+    ) -> JsonObject:
         detail = self._client.file_detail(file_id)
         if not detail or detail.get("resType") == 2:
             raise GuangyapanNotFoundError("光鸭落位文件不存在")
@@ -882,6 +912,7 @@ class GuangyapanStorageProvider:
             and gcid.upper() != source_gcid.upper()
         ):
             raise GuangyapanRequestError("光鸭落位文件哈希不匹配")
+        return detail
 
     def finalize_import(self, *, receipt: JsonObject) -> None:
         self._stage_receipt(receipt, operation="finalize_import")
@@ -1269,6 +1300,20 @@ class GuangyapanStorageProvider:
         value = probed.get("resolution")
         return str(value) if value else None
 
+    def probe_content_hashes(self, *, media: MediaHandle) -> MediaContentHashes | None:
+        file_id = _entry_file_id(media.storage_ref, operation="probe_content_hashes")
+        try:
+            detail = self._client.file_detail(file_id)
+        except GuangyapanError as exc:
+            self._log_failure("probe_content_hashes", exc, file_id)
+            raise _cloud_error("probe_content_hashes", exc) from exc
+        if not detail or detail.get("resType") == 2:
+            raise _error("probe_content_hashes", "source_not_found", "光鸭媒体文件不存在")
+        md5, gcid = _extract_detail_hashes(detail)
+        if md5 is None and gcid is None:
+            return None
+        return MediaContentHashes(content_md5=md5, content_gcid=gcid)
+
     @contextmanager
     def open_cover_source(self, *, media: MediaHandle):
         file_id = _entry_file_id(media.storage_ref, operation="open_cover_source")
@@ -1337,10 +1382,23 @@ class GuangyapanStorageProvider:
     @contextmanager
     def open_transfer_source(self, *, media: MediaHandle):
         file_id = _entry_file_id(media.storage_ref, operation="open_transfer_source")
+        fallback_md5 = None
+        fallback_gcid = None
+        if _valid_source_hash(getattr(media, "content_md5", None), 32) is None:
+            try:
+                detail = self._client.file_detail(file_id)
+            except GuangyapanError as exc:
+                self._log_failure("open_transfer_source", exc, file_id)
+                raise _cloud_error("open_transfer_source", exc) from exc
+            if not detail or detail.get("resType") == 2:
+                raise _error("open_transfer_source", "source_not_found", "光鸭迁移源文件不存在")
+            fallback_md5, fallback_gcid = _extract_detail_hashes(detail)
         yield _GuangyapanTransferSource(
             provider=self,
             media=media,
             file_id=file_id,
+            fallback_md5=fallback_md5,
+            fallback_gcid=fallback_gcid,
         )
 
     def cleanup_transfer_source(
@@ -1411,6 +1469,7 @@ class GuangyapanStorageProvider:
                     "光鸭迁移操作目录包含多个匹配结果",
                     retryable=False,
                 )
+            direct_hit = False
             if existing:
                 uploaded = {"fileId": existing[0]}
             else:
@@ -1425,11 +1484,18 @@ class GuangyapanStorageProvider:
                         "光鸭迁移未命中秒传，跳过上传 library_id={} operation_key={} name={}",
                         self.library.library_id, operation_key, info.file_name,
                     )
+                    self._cleanup_operation_directory(parent_id)
                     return StagedMediaTransfer(status="not_available")
-                task_id = str(token.get("taskId") or "")
-                if not task_id:
-                    return StagedMediaTransfer(status="not_available")
-                uploaded = self._client.wait_upload(task_id)
+                direct_file_id = str(token.get("fileId") or "")
+                if direct_file_id:
+                    uploaded = {"fileId": direct_file_id}
+                    direct_hit = True
+                else:
+                    task_id = str(token.get("taskId") or "")
+                    if not task_id:
+                        self._cleanup_operation_directory(parent_id)
+                        return StagedMediaTransfer(status="not_available")
+                    uploaded = self._client.wait_upload(task_id)
         except ProviderOperationError:
             raise
         except GuangyapanError as exc:
@@ -1438,15 +1504,25 @@ class GuangyapanStorageProvider:
 
         file_id = str(uploaded.get("fileId") or "")
         if not file_id:
+            if not existing:
+                self._cleanup_operation_directory(parent_id)
             return StagedMediaTransfer(status="not_available")
         try:
-            self._verify_staged_file(
-                file_id,
-                expected_parent_id=parent_id,
-                expected_name=target_name,
-                expected_size=int(info.size_bytes),
-                source_gcid="",
-            )
+            delays = (0.5, 1.0) if direct_hit else ()
+            for attempt in range(len(delays) + 1):
+                try:
+                    self._verify_staged_file(
+                        file_id,
+                        expected_parent_id=parent_id,
+                        expected_name=target_name,
+                        expected_size=int(info.size_bytes),
+                        source_gcid="",
+                    )
+                    break
+                except GuangyapanNotFoundError:
+                    if attempt >= len(delays):
+                        raise
+                    time.sleep(delays[attempt])
         except GuangyapanError as exc:
             self._log_failure("stage_transfer", exc, file_id)
             raise _cloud_error("stage_transfer", exc) from exc
@@ -1601,6 +1677,7 @@ class GuangyapanStorageProvider:
         source_parent_id = record.get("source_parent_id")
         operation_dir_id = record.get("operation_dir_id") or ""
         target_name = str(record.get("target_name") or "")
+        content_md5, content_gcid = _extract_detail_hashes(detail)
         return StagedMedia(
             storage_ref=_media_ref(file_id),
             receipt={
@@ -1619,6 +1696,8 @@ class GuangyapanStorageProvider:
             size_bytes=size_bytes,
             duration_seconds=None,
             video_info=None,
+            content_md5=content_md5,
+            content_gcid=content_gcid,
         )
 
     def _staged_transfer_from_record(self, record: JsonObject) -> StagedMediaTransfer | None:

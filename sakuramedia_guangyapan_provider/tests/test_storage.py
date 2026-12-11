@@ -1389,3 +1389,178 @@ def test_validate_import_source_rejects_invalid_ref(
         )
 
     assert error.value.code == "source_not_found"
+
+
+def test_probe_content_hashes_returns_md5_and_gcid(
+    provider: GuangyapanStorageProvider,
+) -> None:
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    client.tree["1"][0]["md5"] = "A" * 32
+    client.tree["1"][0]["gcid"] = "b" * 40
+
+    assert provider.supported_content_hashes == frozenset({"md5", "gcid"})
+    hashes = provider.probe_content_hashes(media=_media(provider, "2", 2048))
+    assert hashes is not None
+    assert hashes.content_md5 == "a" * 32
+    assert hashes.content_gcid == "B" * 40
+    assert hashes.content_sha1 is None
+
+    assert provider.probe_content_hashes(media=_media(provider, "6", 4096)) is None
+
+
+def test_stage_import_returns_content_md5_and_gcid(
+    provider: GuangyapanStorageProvider,
+) -> None:
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    client.tree["1"][0]["md5"] = "1" * 32
+    client.tree["1"][0]["gcid"] = "2" * 40
+    client.tree["5"][0]["md5"] = "3" * 32
+    client.tree["5"][0]["gcid"] = "4" * 40
+
+    copied = provider.stage_import_file(
+        source=_entry("2", "A.mp4", 2048),
+        placement=ImportPlacement(relative_path="videos/A.mp4"),
+        source_disposition="keep",
+        operation_key="job:hash-copy",
+    )
+    assert copied.content_md5 == "1" * 32
+    assert copied.content_gcid == "2" * 40
+
+    moved = provider.stage_import_file(
+        source=_entry("6", "B.mkv", 4096),
+        placement=ImportPlacement(relative_path="videos/B.mkv"),
+        source_disposition="delete_after_commit",
+        operation_key="job:hash-move",
+    )
+    assert moved.content_md5 == "3" * 32
+    assert moved.content_gcid == "4" * 40
+
+
+def test_open_transfer_source_fetches_detail_fallback_and_passes_gcid(
+    provider: GuangyapanStorageProvider,
+) -> None:
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    client.tree["1"][0]["md5"] = "C" * 32
+    client.tree["1"][0]["gcid"] = "d" * 40
+    media = _media(provider, "2", 2048)
+
+    with provider.open_transfer_source(media=media) as source:
+        assert source.info.content_md5 == "c" * 32
+        assert source.info.content_gcid == "D" * 40
+
+
+def test_stage_transfer_accepts_direct_file_id_without_task_id(
+    provider: GuangyapanStorageProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"direct-hit"
+    source_path = tmp_path / "direct.mp4"
+    source_path.write_bytes(payload)
+    client: FakeClient = provider._client  # type: ignore[assignment]
+
+    def direct_upload_token(*, name, size, parent_id, md5=None):
+        file_id = client._new_id()
+        client.tree.setdefault(parent_id, []).append(
+            {"fileId": file_id, "fileName": name, "resType": 1, "fileSize": size, "fileType": 2}
+        )
+        return {"instant": True, "fileId": file_id}
+
+    monkeypatch.setattr(client, "upload_token", direct_upload_token)
+    result = provider.stage_transfer(
+        source=FakeTransferSource(
+            source_path,
+            name="direct.mp4",
+            content_md5=hashlib.md5(payload).hexdigest().upper(),
+        ),
+        placement=ImportPlacement(relative_path="videos/direct.mp4"),
+        operation_key="move:direct-id",
+    )
+    assert result.status == "staged"
+    assert result.storage_ref is not None
+    assert result.storage_ref["file_id"] == str(client._next_id)
+
+
+def test_stage_transfer_not_hit_cleans_up_empty_operation_directory(
+    provider: GuangyapanStorageProvider, tmp_path: Path
+) -> None:
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    client.instant_upload = False
+    source_path = tmp_path / "miss.mp4"
+    source_path.write_bytes(b"miss")
+    operation_key = "move:miss-cleanup"
+    op_dir_name = _operation_directory(operation_key)
+
+    result = provider.stage_transfer(
+        source=FakeTransferSource(
+            source_path,
+            name="miss.mp4",
+            content_md5=hashlib.md5(b"miss").hexdigest().upper(),
+        ),
+        placement=ImportPlacement(relative_path="videos/miss.mp4"),
+        operation_key=operation_key,
+    )
+
+    assert result.status == "not_available"
+    op_dir_id = next(
+        dir_id for _parent, name, dir_id in client.created_dirs if name == op_dir_name
+    )
+    assert [op_dir_id] in client.deleted
+
+
+def test_probe_content_hashes_rejects_missing_or_directory(
+    provider: GuangyapanStorageProvider,
+) -> None:
+    for bad_id in ("missing-id", "5"):
+        with pytest.raises(ProviderOperationError) as excinfo:
+            provider.probe_content_hashes(media=_media(provider, bad_id, 100))
+        assert excinfo.value.code == "source_not_found"
+
+
+def test_stage_import_replay_and_copy_fallback_gcid(
+    provider: GuangyapanStorageProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    client.tree["1"][0]["md5"] = "E" * 32
+    client.tree["1"][0]["gcid"] = "F" * 40
+
+    first = provider.stage_import_file(
+        source=_entry("2", "A.mp4", 2048),
+        placement=ImportPlacement(relative_path="videos/A.mp4"),
+        source_disposition="keep",
+        operation_key="job:replay-hash",
+    )
+    replayed = provider.stage_import_file(
+        source=_entry("2", "A.mp4", 2048),
+        placement=ImportPlacement(relative_path="videos/A.mp4"),
+        source_disposition="keep",
+        operation_key="job:replay-hash",
+    )
+    assert first.content_md5 == replayed.content_md5 == "e" * 32
+    assert first.content_gcid == replayed.content_gcid == "F" * 40
+
+    # copy 后 file_detail 瞬时失败时，不阻断导入并回退沿用 source_ref 里的 gcid
+    source_with_gcid = ImportFile(
+        source_ref={
+            **_entry("2", "A.mp4", 2048).source_ref,
+            "gcid": "f" * 40,
+        },
+        name="A.mp4",
+        relative_path="A.mp4",
+        size_bytes=2048,
+        is_video=True,
+    )
+    real_file_detail = client.file_detail
+
+    def fail_after_copy(file_id: str):
+        if file_id not in {"2", "6"}:
+            raise GuangyapanRequestError("temporary")
+        return real_file_detail(file_id)
+
+    monkeypatch.setattr(client, "file_detail", fail_after_copy)
+    staged_fallback = provider.stage_import_file(
+        source=source_with_gcid,
+        placement=ImportPlacement(relative_path="videos/A.mp4"),
+        source_disposition="keep",
+        operation_key="job:copy-detail-fail",
+    )
+    assert staged_fallback.content_md5 is None
+    assert staged_fallback.content_gcid == "F" * 40
