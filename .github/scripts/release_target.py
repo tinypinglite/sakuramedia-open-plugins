@@ -8,9 +8,13 @@ import json
 import re
 from pathlib import Path
 
+# 正式版 <id>-v1.2.3；测试版 <id>-v1.2.3-beta.N（与前后端 beta 版本号约定一致）。
 TAG_RE = re.compile(
-    r"^(?P<plugin_id>[a-z][a-z0-9_]*)-v(?P<version>\d+\.\d+\.\d+)$"
+    r"^(?P<plugin_id>[a-z][a-z0-9_]*)-v"
+    r"(?P<version>\d+\.\d+\.\d+(?P<beta>-beta\.[1-9]\d*)?)$"
 )
+MIN_HOST_API_VERSION = 18
+MAX_HOST_API_VERSION = 21
 PAGES_ROOT = "https://tinypinglite.github.io/sakuramedia-plugin-market/releases"
 # 仓库根目录允许存在的非插件文件；其余未知条目视为目录结构错误。
 REPO_FILES = {
@@ -37,8 +41,13 @@ def main() -> int:
     match = TAG_RE.fullmatch(args.tag)
     if match is None:
         fail(f"tag must be <plugin_id>-v<version>: {args.tag!r}")
-    if args.prerelease == "true":
-        fail("prerelease builds are not enabled in this iteration")
+    is_beta = match.group("beta") is not None
+    if (args.prerelease == "true") != is_beta:
+        fail(
+            "GitHub prerelease flag must match the tag: beta tags "
+            "(<plugin_id>-v<x.y.z>-beta.<N>) must be published as prerelease, "
+            "stable tags must not"
+        )
 
     plugin_id = match.group("plugin_id")
     version = match.group("version")
@@ -56,8 +65,14 @@ def main() -> int:
             f"manifest version {manifest.get('version')!r} != tag version {version!r}"
         )
     host_api_version = manifest.get("host_api_version")
-    if host_api_version not in (18, 19):
-        fail("host_api_version must be 18 or 19")
+    if (
+        not isinstance(host_api_version, int)
+        or not MIN_HOST_API_VERSION <= host_api_version <= MAX_HOST_API_VERSION
+    ):
+        fail(
+            f"host_api_version must be in "
+            f"[{MIN_HOST_API_VERSION}, {MAX_HOST_API_VERSION}]"
+        )
     if manifest.get("requires_python") != ">=3.10,<3.11":
         fail("requires_python must be >=3.10,<3.11")
 
@@ -85,6 +100,7 @@ def main() -> int:
         "version": version,
         "tag": args.tag,
         "display_name": str(manifest.get("display_name", plugin_id)),
+        "prerelease": "true" if is_beta else "false",
         "host_api_version": str(host_api_version),
     }
     for key, value in outputs.items():
