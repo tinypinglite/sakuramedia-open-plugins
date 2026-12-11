@@ -19,6 +19,9 @@ MEDIA_REF_KIND = "media_local_path"
 MANUAL_SOURCE_REF_KIND = "manual_local_path"
 DOWNLOAD_SOURCE_REF_KIND = "download_local_path"
 IN_PLACE_MEDIA_REF_KIND = "in_place_local_path"
+EXTERNAL_MEDIA_REF_KIND = "external_local_path"
+EXTERNAL_SCAN_ROOT_REF_KIND = "local_scan_root"
+EXTERNAL_SIDECAR_REF_KIND = "external_local_entry"
 
 IDENTITY_FIELDS = ("source_dev", "source_ino", "source_size", "source_mtime_ns")
 
@@ -218,3 +221,37 @@ def in_place_ref(relative_path: str, identity: FileIdentity) -> JsonObject:
 
 def is_in_place_ref(ref: object) -> bool:
     return isinstance(ref, dict) and ref.get("kind") == IN_PLACE_MEDIA_REF_KIND
+
+
+def external_media_ref(
+    root_path: str, relative_path: str, identity: FileIdentity
+) -> JsonObject:
+    return {
+        "version": LOCAL_REF_VERSION,
+        "kind": EXTERNAL_MEDIA_REF_KIND,
+        "root_path": root_path,
+        "relative_path": relative_path,
+        "read_only": True,
+        **identity.to_dict(),
+    }
+
+
+def is_external_media_ref(ref: object) -> bool:
+    return isinstance(ref, dict) and ref.get("kind") == EXTERNAL_MEDIA_REF_KIND
+
+
+def external_scan_root_ref(path: str) -> JsonObject:
+    return {
+        "version": LOCAL_REF_VERSION,
+        "kind": EXTERNAL_SCAN_ROOT_REF_KIND,
+        "path": path,
+    }
+
+
+def external_entry_ref(root_path: str, relative_path: str) -> JsonObject:
+    return {
+        "version": LOCAL_REF_VERSION,
+        "kind": EXTERNAL_SIDECAR_REF_KIND,
+        "root_path": root_path,
+        "relative_path": relative_path,
+    }

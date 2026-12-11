@@ -21,10 +21,14 @@ from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
     ClipArtifact,
+    ConnectionHandle,
     ContentHashKind,
+    ExternalScanEntry,
+    ExternalScanEntryKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
+    IndexedExternalMedia,
     JsonObject,
     LibraryHandle,
     MediaContentHashes,
@@ -32,8 +36,11 @@ from src.plugins.provider_protocol import (
     MediaTransferSource,
     MediaTransferSourceInfo,
     PlaybackContext,
+    ProviderDiagnosticCheck,
+    ProviderDiagnosticReport,
     ProviderOperationError,
     ScanProgressCallback,
+    ScanRootSpec,
     StagedMedia,
     StagedMediaTransfer,
     StorageSpaceUsage,
@@ -75,6 +82,7 @@ REF_VERSION = 1
 DIR_REF_KIND = "cloud115_dir"
 ENTRY_REF_KIND = "cloud115_entry"
 MEDIA_REF_KIND = "cloud115_media"
+EXTERNAL_MEDIA_REF_KIND = "cloud115_external_media"
 STAGE_RECEIPT_KIND = "cloud115_stage"
 TRANSFER_RECEIPT_KIND = "cloud115_transfer_stage"
 THUMBNAIL_INTERVAL_SECONDS = 10
@@ -100,6 +108,7 @@ _VIDEO_SUFFIXES = frozenset(
     {
         ".3gp",
         ".avi",
+        ".f4v",
         ".flv",
         ".m2ts",
         ".m4v",
@@ -109,12 +118,125 @@ _VIDEO_SUFFIXES = frozenset(
         ".mpeg",
         ".mpg",
         ".mts",
+        ".ogv",
+        ".rm",
         ".rmvb",
         ".ts",
         ".webm",
         ".wmv",
     }
 )
+_SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub"})
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
+
+
+def _classify_scan_kind(entry: Cloud115Entry) -> ExternalScanEntryKind:
+    if entry.is_video or _is_video(entry.name):
+        return "video"
+    suffix = PurePosixPath(entry.name).suffix.lower()
+    if suffix in _SUBTITLE_SUFFIXES:
+        return "subtitle"
+    if suffix == ".nfo":
+        return "nfo"
+    if suffix in _IMAGE_SUFFIXES:
+        return "image"
+    return "other"
+
+
+class Cloud115ConnectionOperations:
+    """115 存储连接级操作：目录浏览、账号空间用量与登录存活诊断。"""
+
+    def __init__(self, *, connection: ConnectionHandle) -> None:
+        config = connection.connection_config
+        cookie = config.get("device_cookie") if isinstance(config, dict) else None
+        if not isinstance(cookie, str) or not cookie:
+            raise _error("build_connection_ops", "invalid_config", "115 存储连接缺少设备 Cookie")
+        self.connection = connection
+        self._device_cookie = cookie
+
+    def browse(
+        self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
+    ) -> BrowsePage:
+        if not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise _error("browse", "invalid_config", "浏览分页参数无效")
+        cid = "0" if parent_ref is None else _directory_ref(parent_ref, operation="browse")
+        try:
+            offset = 0 if cursor in {None, ""} else int(cursor)
+            if offset < 0:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise _error("browse", "invalid_config", "浏览游标无效") from exc
+
+        async def list_page():
+            async with Cloud115Client(self._device_cookie) as client:
+                return await client.list_dir(cid, offset=offset, limit=limit)
+
+        try:
+            entries, total = run_sync(list_page())
+        except Cloud115Error as exc:
+            raise _cloud_error("browse", exc) from exc
+        result = tuple(Cloud115StorageProvider._browse_entry(entry) for entry in entries)
+        next_cursor = str(offset + len(entries)) if offset + len(entries) < total else None
+        return BrowsePage(entries=result, next_cursor=next_cursor)
+
+    def get_space_usage(self) -> StorageSpaceUsage | None:
+        async def query():
+            async with Cloud115Client(self._device_cookie) as client:
+                return await client.space_info()
+
+        try:
+            usage = run_sync(query())
+        except Cloud115Error as exc:
+            raise _cloud_error("get_space_usage", exc) from exc
+        return StorageSpaceUsage(
+            total_bytes=usage.total_bytes,
+            used_bytes=usage.used_bytes,
+            free_bytes=usage.free_bytes,
+        )
+
+    def test_connection(self) -> ProviderDiagnosticReport:
+        async def check():
+            async with Cloud115Client(self._device_cookie) as client:
+                alive = await client.check_alive()
+                return alive, client.user_id
+
+        try:
+            alive, uid = run_sync(check())
+        except Cloud115Error as exc:
+            return ProviderDiagnosticReport(
+                status="failed",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="auth",
+                        status="failed",
+                        code=_cloud_error("test_connection", exc).code,
+                        message=safe_error_message(exc) or "115 连接检测失败",
+                    ),
+                ),
+            )
+        if not alive:
+            return ProviderDiagnosticReport(
+                status="failed",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="auth",
+                        status="failed",
+                        code="authentication_failed",
+                        message="115 专用设备 Cookie 已失效，请重新登录",
+                    ),
+                ),
+            )
+        return ProviderDiagnosticReport(
+            status="ok",
+            checks=(
+                ProviderDiagnosticCheck(
+                    key="auth",
+                    status="ok",
+                    code="ok",
+                    message=f"115 账号连接正常（UID: {uid}）",
+                ),
+            ),
+        )
 
 
 def _metadata_resolution(info: JsonObject) -> str | None:
@@ -207,17 +329,177 @@ class Cloud115StorageProvider:
         if not isinstance(config, dict):
             raise _error("build_storage", "invalid_config", "115 媒体库配置无效")
         cookie = config.get("device_cookie")
+        library_mode = getattr(library, "library_mode", "managed")
         media_root = config.get("media_root_cid")
-        if not isinstance(cookie, str) or not cookie or not isinstance(media_root, str) or not media_root:
+        if not isinstance(cookie, str) or not cookie:
+            raise _error("build_storage", "invalid_config", "115 媒体库配置不完整")
+        if library_mode != "external_scan" and (not isinstance(media_root, str) or not media_root):
             raise _error("build_storage", "invalid_config", "115 媒体库配置不完整")
         self.library = library
+        self._library_mode = library_mode
         self._device_cookie = cookie
-        self._media_root_cid = media_root
+        self._media_root_cid = media_root if isinstance(media_root, str) else ""
         self.data_dir = data_dir
         self._hls_max_workers = hls_max_workers
         self._playback = Cloud115Playback(device_cookie=cookie)
         self._transfer_state = TransferState()
         self._transfer_directories: dict[str, dict[str, str]] = {}
+
+    # ------------------------------------------------------------------
+    # 外部只读扫描原语（StorageExternalScanProvider）
+    # ------------------------------------------------------------------
+
+    def validate_scan_roots(
+        self, *, scan_roots: tuple[ScanRootSpec, ...]
+    ) -> tuple[ScanRootSpec, ...]:
+        op = "validate_scan_roots"
+        cids: list[str] = []
+        ancestors_by_cid: dict[str, frozenset[str]] = {}
+        normalized: list[ScanRootSpec] = []
+        for spec in scan_roots:
+            cid = _directory_ref(spec.root_ref, operation=op)
+            if cid == "0":
+                raise _error(op, "invalid_config", "不支持直接扫描 115 根目录，请选择具体文件夹")
+            if cid in cids:
+                raise _error(op, "invalid_config", "扫描目录存在重复")
+
+            async def fetch_info(target_cid: str = cid):
+                async with Cloud115Client(self._device_cookie) as client:
+                    return await client.directory_info(target_cid)
+
+            try:
+                info = run_sync(fetch_info())
+            except Cloud115Error as exc:
+                raise _cloud_error(op, exc) from exc
+            anc = frozenset(aid for aid, _ in info.ancestors)
+            for existing_cid in cids:
+                if existing_cid in anc or cid in ancestors_by_cid[existing_cid]:
+                    raise _error(op, "invalid_config", "扫描目录不能相互嵌套")
+            cids.append(cid)
+            ancestors_by_cid[cid] = anc
+            parts = [name for _aid, name in info.ancestors if name]
+            if info.name:
+                parts.append(info.name)
+            display_path = "/" + "/".join(parts) if parts else spec.display_path
+            normalized.append(
+                ScanRootSpec(
+                    root_key=spec.root_key,
+                    root_ref={"version": REF_VERSION, "kind": DIR_REF_KIND, "cid": cid},
+                    display_path=display_path,
+                )
+            )
+        return tuple(normalized)
+
+    def check_scan_root_available(self, *, root_ref: JsonObject) -> None:
+        op = "check_scan_root_available"
+        cid = _directory_ref(root_ref, operation=op)
+        if cid == "0":
+            raise _error(op, "invalid_config", "115 扫描目录无效")
+
+        async def check():
+            async with Cloud115Client(self._device_cookie) as client:
+                return await client.directory_info(cid)
+
+        try:
+            run_sync(check())
+        except Cloud115Error as exc:
+            raise _cloud_error(op, exc) from exc
+
+    def scan_external_root(
+        self,
+        *,
+        root_ref: JsonObject,
+        progress_callback: ScanProgressCallback | None = None,
+    ) -> tuple[ExternalScanEntry, ...]:
+        op = "scan_external_root"
+        cid = _directory_ref(root_ref, operation=op)
+        try:
+            raw_files = run_sync(self._scan_dir(cid, progress_callback))
+        except Cloud115Error as exc:
+            raise _cloud_error(op, exc) from exc
+        entries: list[ExternalScanEntry] = []
+        for item in raw_files:
+            cloud_entry = _entry_ref(item.source_ref, operation=op)
+            kind = _classify_scan_kind(cloud_entry)
+            if kind == "other":
+                continue
+            modified_at = (
+                datetime.fromtimestamp(cloud_entry.modified_at, tz=timezone.utc)
+                if cloud_entry.modified_at > 0
+                else None
+            )
+            entries.append(
+                ExternalScanEntry(
+                    source_ref=dict(item.source_ref),
+                    relative_path=item.relative_path,
+                    name=item.name,
+                    kind=kind,
+                    size_bytes=item.size_bytes,
+                    modified_at=modified_at,
+                    external_file_id=cloud_entry.entry_id,
+                    content_sha1=_valid_source_hash(cloud_entry.sha1, 40),
+                )
+            )
+        return tuple(entries)
+
+    def index_external_media(
+        self, *, entry: ExternalScanEntry, probe_metadata: bool = True
+    ) -> IndexedExternalMedia:
+        op = "index_external_media"
+        cloud_entry = _entry_ref(entry.source_ref, operation=op)
+        storage_ref = _external_media_ref(cloud_entry)
+        duration: int | None = None
+        resolution: str | None = None
+        video_info: JsonObject | None = None
+        if probe_metadata:
+            try:
+                async def probe():
+                    async with Cloud115Client(self._device_cookie) as client:
+                        return await self._probe_import_video_info(client, cloud_entry)
+
+                probed_duration, probed_info, probed_res = run_sync(probe())
+                duration = probed_duration
+                video_info = probed_info
+                resolution = probed_res
+            except Exception as exc:
+                logger.warning(
+                    "115 external media probe deferred fid={} detail={}",
+                    cloud_entry.entry_id,
+                    exc,
+                )
+        return IndexedExternalMedia(
+            storage_ref=storage_ref,
+            size_bytes=cloud_entry.size_bytes,
+            duration_seconds=duration,
+            video_info=video_info,
+            resolution=resolution,
+            external_file_id=cloud_entry.entry_id,
+            content_sha1=_valid_source_hash(cloud_entry.sha1, 40),
+        )
+
+    def read_sidecar_bytes(self, *, source_ref: JsonObject, max_bytes: int) -> bytes:
+        op = "read_sidecar_bytes"
+        entry = _entry_ref(source_ref, operation=op)
+        if entry.is_dir:
+            raise _error(op, "source_not_found", "115 侧车文件不存在")
+        if entry.size_bytes > max_bytes:
+            raise _error(op, "unsupported", "115 侧车文件超过大小上限")
+
+        async def read() -> bytes:
+            async with Cloud115Client(self._device_cookie) as client:
+                return await client.download_bytes(
+                    entry.pickcode,
+                    user_agent=_BROWSER_USER_AGENT,
+                    max_bytes=max_bytes,
+                )
+
+        try:
+            data = run_sync(read())
+        except Cloud115Error as exc:
+            raise _cloud_error(op, exc) from exc
+        if len(data) > max_bytes:
+            raise _error(op, "unsupported", "115 侧车文件超过大小上限")
+        return data
 
     def browse(
         self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
@@ -406,6 +688,8 @@ class Cloud115StorageProvider:
     def cleanup_transfer_source(
         self, *, media: MediaHandle, source: MediaTransferSource
     ) -> None:
+        if _is_external_media_ref(media.storage_ref):
+            return
         if (
             not isinstance(source, _Cloud115TransferSource)
             or source._provider is not self
@@ -1256,6 +1540,8 @@ class Cloud115StorageProvider:
             raise _cloud_error("abort_import", exc) from exc
 
     def delete_media(self, *, media: MediaHandle) -> None:
+        if _is_external_media_ref(media.storage_ref):
+            raise _error("delete_media", "unsupported", "外部扫描媒体为只读引用，禁止删除 115 原文件")
         entry = _media_entry(media.storage_ref, operation="delete_media")
 
         async def delete() -> None:
@@ -1956,6 +2242,19 @@ def _media_ref(entry: Cloud115Entry) -> JsonObject:
     return result
 
 
+def _external_media_ref(entry: Cloud115Entry) -> JsonObject:
+    result = _entry_source_ref(entry)
+    result["kind"] = EXTERNAL_MEDIA_REF_KIND
+    result["read_only"] = True
+    return result
+
+
+def _is_external_media_ref(ref: object) -> bool:
+    return isinstance(ref, dict) and (
+        ref.get("kind") == EXTERNAL_MEDIA_REF_KIND or ref.get("read_only") is True
+    )
+
+
 def _entry_ref(ref: object, *, operation: str) -> Cloud115Entry:
     if not isinstance(ref, dict) or ref.get("version") != REF_VERSION or ref.get("kind") != ENTRY_REF_KIND:
         raise _error(operation, "source_not_found", "115 文件引用无效")
@@ -1963,7 +2262,11 @@ def _entry_ref(ref: object, *, operation: str) -> Cloud115Entry:
 
 
 def _media_entry(ref: object, *, operation: str) -> Cloud115Entry:
-    if not isinstance(ref, dict) or ref.get("version") != REF_VERSION or ref.get("kind") != MEDIA_REF_KIND:
+    if (
+        not isinstance(ref, dict)
+        or ref.get("version") != REF_VERSION
+        or ref.get("kind") not in {MEDIA_REF_KIND, EXTERNAL_MEDIA_REF_KIND}
+    ):
         raise _error(operation, "source_not_found", "115 媒体引用无效")
     return _entry_from_values(ref, operation=operation)
 

@@ -28,17 +28,25 @@ from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
     ClipArtifact,
+    ConnectionHandle,
     ContentHashKind,
+    ExternalScanEntry,
+    ExternalScanEntryKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
+    IndexedExternalMedia,
     JsonObject,
     LibraryHandle,
     MediaContentHashes,
     MediaHandle,
     MediaTransferSource,
     MediaTransferSourceInfo,
+    ProviderDiagnosticCheck,
+    ProviderDiagnosticReport,
     ProviderOperationError,
+    ScanProgressCallback,
+    ScanRootSpec,
     StagedMedia,
     StagedMediaTransfer,
     StorageSpaceUsage,
@@ -75,6 +83,7 @@ REF_VERSION = 1
 DIR_REF_KIND = "guangyapan_dir"
 ENTRY_REF_KIND = "guangyapan_entry"
 MEDIA_REF_KIND = "guangyapan_media"
+EXTERNAL_MEDIA_REF_KIND = "guangyapan_external_media"
 FILE_RECEIPT_KIND = "guangyapan_file"
 STAGE_RECEIPT_KIND = "guangyapan_stage"
 TRANSFER_RECEIPT_KIND = "guangyapan_transfer_stage"
@@ -161,6 +170,22 @@ def _extract_detail_hashes(detail: JsonObject) -> tuple[str | None, str | None]:
     return (md5.lower() if md5 else None, gcid.upper() if gcid else None)
 
 
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
+
+
+def _classify_scan_kind(item: JsonObject) -> ExternalScanEntryKind:
+    if _is_video(item):
+        return "video"
+    suffix = PurePosixPath(str(item.get("fileName") or "")).suffix.lower()
+    if suffix in _SUBTITLE_SUFFIXES:
+        return "subtitle"
+    if suffix == ".nfo":
+        return "nfo"
+    if suffix in _IMAGE_SUFFIXES:
+        return "image"
+    return "other"
+
+
 def _is_importable(item: JsonObject) -> bool:
     suffix = PurePosixPath(str(item.get("fileName") or "")).suffix.lower()
     return _is_video(item) or suffix in _SUBTITLE_SUFFIXES
@@ -205,7 +230,7 @@ def _entry_file_id(source_ref: JsonObject, *, operation: str) -> str:
     if (
         not isinstance(source_ref, dict)
         or source_ref.get("v") != REF_VERSION
-        or source_ref.get("kind") not in {ENTRY_REF_KIND, MEDIA_REF_KIND}
+        or source_ref.get("kind") not in {ENTRY_REF_KIND, MEDIA_REF_KIND, EXTERNAL_MEDIA_REF_KIND}
     ):
         raise _error(operation, "source_not_found", "光鸭文件引用无效")
     file_id = source_ref.get("file_id")
@@ -216,6 +241,21 @@ def _entry_file_id(source_ref: JsonObject, *, operation: str) -> str:
 
 def _media_ref(file_id: str) -> JsonObject:
     return {"v": REF_VERSION, "kind": MEDIA_REF_KIND, "file_id": file_id}
+
+
+def _external_media_ref(file_id: str) -> JsonObject:
+    return {
+        "v": REF_VERSION,
+        "kind": EXTERNAL_MEDIA_REF_KIND,
+        "file_id": file_id,
+        "read_only": True,
+    }
+
+
+def _is_external_media_ref(ref: object) -> bool:
+    return isinstance(ref, dict) and (
+        ref.get("kind") == EXTERNAL_MEDIA_REF_KIND or ref.get("read_only") is True
+    )
 
 
 def _operation_directory(operation_key: str) -> str:
@@ -284,6 +324,85 @@ class _GuangyapanTransferSource:
         return None
 
 
+class GuangyapanConnectionOperations:
+    """光鸭存储连接级操作：目录浏览、空间用量与登录连通性诊断。"""
+
+    def __init__(self, *, connection: ConnectionHandle) -> None:
+        config = connection.connection_config
+        token = config.get("refresh_token") if isinstance(config, dict) else None
+        if not isinstance(token, str) or not token:
+            raise _error("build_connection_ops", "invalid_config", "光鸭存储连接缺少 refresh_token")
+        self.connection = connection
+        self._client = GuangyapanClient(token)
+
+    def browse(
+        self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
+    ) -> BrowsePage:
+        if not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise _error("browse", "invalid_config", "浏览分页参数无效")
+        parent_id = "" if parent_ref is None else _dir_ref(parent_ref)
+        try:
+            page = 0 if cursor in {None, ""} else int(cursor)
+            if page < 0:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise _error("browse", "invalid_config", "浏览游标无效") from exc
+        try:
+            items, has_more = self._client.list_dir(
+                parent_id, page_no=page, page_size=limit
+            )
+        except GuangyapanError as exc:
+            raise _cloud_error("browse", exc) from exc
+        entries = tuple(
+            GuangyapanStorageProvider._browse_entry(item, parent_id=parent_id)
+            for item in items
+        )
+        return BrowsePage(entries=entries, next_cursor=str(page + 1) if has_more else None)
+
+    def get_space_usage(self) -> StorageSpaceUsage | None:
+        try:
+            assets = self._client.assets()
+        except GuangyapanError as exc:
+            raise _cloud_error("get_space_usage", exc) from exc
+        total = assets.get("totalCapacity")
+        used = assets.get("usedCapacity")
+        if not isinstance(total, int) or not isinstance(used, int):
+            return None
+        return StorageSpaceUsage(
+            total_bytes=total,
+            used_bytes=used,
+            free_bytes=max(0, total - used),
+        )
+
+    def test_connection(self) -> ProviderDiagnosticReport:
+        try:
+            account = self._client.user_me()
+            uid = str(account.get("sub") or "")
+        except GuangyapanError as exc:
+            return ProviderDiagnosticReport(
+                status="failed",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="auth",
+                        status="failed",
+                        code=_cloud_error("test_connection", exc).code,
+                        message=safe_error_message(exc) or "光鸭账号检测失败",
+                    ),
+                ),
+            )
+        return ProviderDiagnosticReport(
+            status="ok",
+            checks=(
+                ProviderDiagnosticCheck(
+                    key="auth",
+                    status="ok",
+                    code="ok",
+                    message=f"光鸭账号连接正常（ID: {uid}）",
+                ),
+            ),
+        )
+
+
 class GuangyapanStorageProvider:
     supported_content_hashes: frozenset[ContentHashKind] = frozenset({"md5", "gcid"})
     def __init__(
@@ -296,14 +415,16 @@ class GuangyapanStorageProvider:
         if not isinstance(config, dict):
             raise _error("build_storage", "invalid_config", "光鸭媒体库配置无效")
         refresh_token = config.get("refresh_token")
+        library_mode = getattr(library, "library_mode", "managed")
         media_root_id = config.get("media_root_id")
         if not isinstance(refresh_token, str) or not refresh_token:
             raise _error("build_storage", "invalid_config", "光鸭媒体库缺少 refresh_token")
-        if not isinstance(media_root_id, str):
+        if library_mode != "external_scan" and not isinstance(media_root_id, str):
             raise _error("build_storage", "invalid_config", "光鸭媒体库缺少媒体目录")
         self.library = library
+        self._library_mode = library_mode
         self.data_dir = Path(data_dir)
-        self._media_root_id = media_root_id
+        self._media_root_id = media_root_id if isinstance(media_root_id, str) else ""
         self._client = GuangyapanClient(refresh_token)
         self._playback = GuangyapanPlayback(
             self._client,
@@ -320,6 +441,161 @@ class GuangyapanStorageProvider:
         self._import_directory_caches: OrderedDict[
             str, dict[tuple[str, str], str]
         ] = OrderedDict()
+
+    # ---------------------------------------------------------------- 外部只读扫描原语
+
+    def validate_scan_roots(
+        self, *, scan_roots: tuple[ScanRootSpec, ...]
+    ) -> tuple[ScanRootSpec, ...]:
+        op = "validate_scan_roots"
+        dir_ids: list[str] = []
+        normalized: list[ScanRootSpec] = []
+        for spec in scan_roots:
+            dir_id = _dir_ref(spec.root_ref)
+            if not dir_id:
+                raise _error(op, "invalid_config", "不支持直接扫描光鸭根目录，请选择具体文件夹")
+            if dir_id in dir_ids:
+                raise _error(op, "invalid_config", "扫描目录存在重复")
+            try:
+                detail = self._client.file_detail(dir_id)
+            except GuangyapanError as exc:
+                raise _cloud_error(op, exc) from exc
+            if not detail or detail.get("resType") != 2:
+                raise _error(op, "source_not_found", "光鸭扫描目录不存在")
+            for existing_id in dir_ids:
+                if self._is_at_or_below(dir_id, existing_id) or self._is_at_or_below(
+                    existing_id, dir_id
+                ):
+                    raise _error(op, "invalid_config", "扫描目录不能相互嵌套")
+            dir_ids.append(dir_id)
+            display_name = str(detail.get("fileName") or "").strip()
+            display_path = spec.display_path or (f"/{display_name}" if display_name else dir_id)
+            normalized.append(
+                ScanRootSpec(
+                    root_key=spec.root_key,
+                    root_ref={"v": REF_VERSION, "kind": DIR_REF_KIND, "file_id": dir_id},
+                    display_path=display_path,
+                )
+            )
+        return tuple(normalized)
+
+    def check_scan_root_available(self, *, root_ref: JsonObject) -> None:
+        op = "check_scan_root_available"
+        dir_id = _dir_ref(root_ref)
+        if not dir_id:
+            raise _error(op, "invalid_config", "光鸭扫描目录无效")
+        try:
+            detail = self._client.file_detail(dir_id)
+        except GuangyapanError as exc:
+            raise _cloud_error(op, exc) from exc
+        if not detail or detail.get("resType") != 2:
+            raise _error(op, "source_not_found", "光鸭扫描目录不存在")
+
+    def scan_external_root(
+        self,
+        *,
+        root_ref: JsonObject,
+        progress_callback: ScanProgressCallback | None = None,
+    ) -> tuple[ExternalScanEntry, ...]:
+        op = "scan_external_root"
+        dir_id = _dir_ref(root_ref)
+        if not dir_id:
+            raise _error(op, "invalid_config", "光鸭扫描目录无效")
+        reporter = _ScanReporter(progress_callback)
+        try:
+            reporter.start("扫描目录")
+            tree = load_library_tree(
+                self._client,
+                progress_callback=lambda current, _total: reporter.tick(current, 0),
+            )
+            results: list[ExternalScanEntry] = []
+            for item, relative in tree.subtree(dir_id):
+                if item.get("resType") == 2:
+                    continue
+                kind = _classify_scan_kind(item)
+                if kind == "other":
+                    continue
+                md5, gcid = _extract_detail_hashes(item)
+                results.append(
+                    ExternalScanEntry(
+                        source_ref=_entry_ref(item),
+                        relative_path=relative,
+                        name=str(item.get("fileName") or ""),
+                        kind=kind,
+                        size_bytes=max(0, int(item.get("fileSize") or 0)),
+                        modified_at=_modified_at(item),
+                        external_file_id=str(item.get("fileId") or "") or None,
+                        content_md5=md5,
+                        content_gcid=gcid,
+                    )
+                )
+            results.sort(key=lambda e: (e.relative_path.casefold(), e.relative_path))
+            reporter.finish(len(results))
+            return tuple(results)
+        except GuangyapanError as exc:
+            self._log_failure(op, exc, dir_id)
+            raise _cloud_error(op, exc) from exc
+
+    def index_external_media(
+        self, *, entry: ExternalScanEntry, probe_metadata: bool = True
+    ) -> IndexedExternalMedia:
+        op = "index_external_media"
+        file_id = _entry_file_id(entry.source_ref, operation=op)
+        storage_ref = _external_media_ref(file_id)
+        duration: int | None = None
+        resolution: str | None = None
+        video_info: JsonObject | None = None
+        if probe_metadata and entry.size_bytes > 0:
+            try:
+                with self._reader(
+                    file_id,
+                    file_size=entry.size_bytes,
+                    max_fetched_bytes=_PROBE_MAX_FETCHED_BYTES,
+                ) as reader:
+                    probed = _probe_video(reader)
+                    if probed is not None:
+                        duration = getattr(probed, "duration_seconds", None)
+                        resolution = getattr(probed, "resolution", None)
+                        video_info = getattr(probed, "video_info", None)
+            except (GuangyapanReadBudgetExceeded, GuangyapanRateLimitError, GuangyapanError, Exception) as exc:
+                logger.warning(
+                    "Guangyapan external media probe deferred file_id={} detail={}",
+                    file_id,
+                    exc,
+                )
+        return IndexedExternalMedia(
+            storage_ref=storage_ref,
+            size_bytes=entry.size_bytes,
+            duration_seconds=duration,
+            video_info=video_info,
+            resolution=resolution,
+            external_file_id=file_id,
+            content_md5=entry.content_md5,
+            content_gcid=entry.content_gcid,
+        )
+
+    def read_sidecar_bytes(self, *, source_ref: JsonObject, max_bytes: int) -> bytes:
+        op = "read_sidecar_bytes"
+        file_id = _entry_file_id(source_ref, operation=op)
+        raw_size = source_ref.get("size_bytes")
+        size = int(raw_size) if isinstance(raw_size, int) and raw_size > 0 else None
+        if size is None:
+            try:
+                detail = self._client.file_detail(file_id)
+                size = int((detail or {}).get("fileSize") or 0)
+            except GuangyapanError as exc:
+                raise _cloud_error(op, exc) from exc
+        if size <= 0 or size > max_bytes:
+            raise _error(op, "unsupported", "光鸭侧车文件超过大小上限或为空")
+        try:
+            with self._reader(file_id, file_size=size, max_fetched_bytes=max_bytes + 4096) as reader:
+                content = reader.read(max_bytes + 1)
+        except GuangyapanError as exc:
+            self._log_failure(op, exc, file_id)
+            raise _cloud_error(op, exc) from exc
+        if len(content) > max_bytes:
+            raise _error(op, "unsupported", "光鸭侧车文件超过大小上限")
+        return content
 
     # ---------------------------------------------------------------- 浏览
 
@@ -977,6 +1253,8 @@ class GuangyapanStorageProvider:
             )
 
     def delete_media(self, *, media: MediaHandle) -> None:
+        if _is_external_media_ref(media.storage_ref):
+            raise _error("delete_media", "unsupported", "外部扫描媒体为只读引用，禁止删除光鸭原文件")
         file_id = _entry_file_id(media.storage_ref, operation="delete_media")
         self._delete_files("delete_media", [file_id])
 
@@ -1404,6 +1682,8 @@ class GuangyapanStorageProvider:
     def cleanup_transfer_source(
         self, *, media: MediaHandle, source: MediaTransferSource
     ) -> None:
+        if _is_external_media_ref(media.storage_ref):
+            return
         if (
             not isinstance(source, _GuangyapanTransferSource)
             or source._provider is not self

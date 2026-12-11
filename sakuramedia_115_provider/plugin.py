@@ -16,10 +16,14 @@ from src.plugins import (
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_EXTENSION_KEY,
     ConfigField,
+    ConnectionHandle,
     JsonObject,
     LibraryHandle,
     LibraryLoginSpec,
+    LibraryMode,
+    PreparedConnection,
     PreparedLibrary,
+    PreparedLibraryConfig,
     PreparedLibraryLogin,
     ProviderOperationError,
     WebLoginCookieCapture,
@@ -135,11 +139,31 @@ LIBRARY_CONFIG_FIELDS = (
 )
 
 
+CONNECTION_CONFIG_FIELDS = (
+    LIBRARY_CONFIG_FIELDS[0],
+    LIBRARY_CONFIG_FIELDS[1],
+    LIBRARY_CONFIG_FIELDS[2],
+    LIBRARY_CONFIG_FIELDS[5],
+)
+
+MANAGED_LIBRARY_CONFIG_FIELDS = (
+    LIBRARY_CONFIG_FIELDS[3],
+    LIBRARY_CONFIG_FIELDS[4],
+    LIBRARY_CONFIG_FIELDS[6],
+    LIBRARY_CONFIG_FIELDS[7],
+)
+
+
 class Cloud115MediaProviderBundle:
     provider_key = "cloud115"
     display_name = DISPLAY_NAME
+    connection_config_fields = CONNECTION_CONFIG_FIELDS
+    connection_login = LIBRARY_LOGIN
+    managed_library_config_fields = MANAGED_LIBRARY_CONFIG_FIELDS
     library_config_fields = LIBRARY_CONFIG_FIELDS
     library_login = LIBRARY_LOGIN
+    supports_external_scan = True
+    external_scan_config_fields = ()
     playback_deliveries = ("redirect", "proxy")
     merged_playback_format = "mp4"
 
@@ -148,14 +172,116 @@ class Cloud115MediaProviderBundle:
         self._settings = settings
         self.downloads = Cloud115OfflineDownloadComponent()
 
+    def prepare_connection(
+        self,
+        *,
+        submitted_config: JsonObject,
+        previous: ConnectionHandle | None,
+    ) -> PreparedConnection:
+        if not isinstance(submitted_config, dict):
+            raise _error("prepare_connection", "invalid_config", "115 配置无效")
+        unknown = set(submitted_config) - {field.key for field in CONNECTION_CONFIG_FIELDS}
+        if unknown:
+            raise _error("prepare_connection", "invalid_config", "115 连接配置字段无效")
+        previous_config = (
+            previous.connection_config
+            if previous is not None and isinstance(previous.connection_config, dict)
+            else {}
+        )
+        device_app_value = submitted_config.get("device_app")
+        if device_app_value is None:
+            device_app_value = previous_config.get("device_app")
+        device_app = _normalise_device_app(device_app_value)
+        web_cookie = _text_field(submitted_config, previous_config, "web_cookie")
+        submitted_device_cookie = _optional_text_field(submitted_config, "device_cookie")
+        try:
+            device_cookie, account_uid = run_sync(
+                self._resolve_device_session(
+                    web_cookie=web_cookie,
+                    device_app=device_app,
+                    submitted_device_cookie=submitted_device_cookie,
+                    previous_config=previous_config,
+                    operation="prepare_connection",
+                )
+            )
+        except Cloud115Error as exc:
+            raise _cloud_error("prepare_connection", exc) from exc
+        return PreparedConnection(
+            connection_config={
+                "web_cookie": web_cookie,
+                "device_app": device_app,
+                "device_cookie": device_cookie,
+                "account_uid": account_uid,
+            },
+            account_key=account_uid,
+            account_label=account_uid,
+        )
+
+    def resolve_connection_login(self, *, captured: JsonObject) -> PreparedLibraryLogin:
+        return self.resolve_library_login(captured=captured)
+
+    def build_connection_ops(self, *, connection: ConnectionHandle):
+        from .storage import Cloud115ConnectionOperations
+
+        return Cloud115ConnectionOperations(connection=connection)
+
     def prepare_library(
         self,
         *,
         submitted_config: JsonObject,
         previous: LibraryHandle | None,
-    ) -> PreparedLibrary:
+        connection: ConnectionHandle | None = None,
+        library_mode: LibraryMode | None = None,
+    ) -> PreparedLibrary | PreparedLibraryConfig:
         if not isinstance(submitted_config, dict):
             raise _error("prepare_library", "invalid_config", "115 配置无效")
+        if connection is not None or library_mode is not None:
+            if library_mode == "external_scan":
+                return PreparedLibraryConfig(library_config=dict(submitted_config))
+            unknown = set(submitted_config) - {
+                field.key for field in MANAGED_LIBRARY_CONFIG_FIELDS
+            }
+            if unknown:
+                raise _error("prepare_library", "invalid_config", "115 配置字段无效")
+            device_cookie = (
+                (connection.connection_config or {}).get("device_cookie")
+                if connection is not None
+                else None
+            )
+            if not isinstance(device_cookie, str) or not device_cookie:
+                raise _error("prepare_library", "authentication_failed", "115 存储连接未登录")
+            media_root_path = _normalise_directory_path(
+                submitted_config.get("media_root_path")
+            )
+            downloads_root_path = _normalise_directory_path(
+                submitted_config.get("downloads_root_path")
+            )
+
+            async def _resolve_dirs() -> tuple[str, str]:
+                async with Cloud115Client(device_cookie) as client:
+                    media_root = await _resolve_directory_path(client, media_root_path)
+                    downloads_root = await _resolve_directory_path(
+                        client, downloads_root_path
+                    )
+                    return media_root, downloads_root
+
+            try:
+                media_cid, downloads_cid = run_sync(_resolve_dirs())
+            except Cloud115NotFoundError as exc:
+                raise _error(
+                    "prepare_library", "invalid_config", "115 配置的目录不存在"
+                ) from exc
+            except Cloud115Error as exc:
+                raise _cloud_error("prepare_library", exc) from exc
+            return PreparedLibraryConfig(
+                library_config={
+                    "media_root_path": media_root_path,
+                    "downloads_root_path": downloads_root_path,
+                    "media_root_cid": media_cid,
+                    "downloads_root_cid": downloads_cid,
+                }
+            )
+
         unknown = set(submitted_config) - {field.key for field in LIBRARY_CONFIG_FIELDS}
         if unknown:
             raise _error("prepare_library", "invalid_config", "115 配置字段无效")
@@ -191,6 +317,58 @@ class Cloud115MediaProviderBundle:
             logger.warning("115 媒体库配置准备失败 media_root={} downloads_root={} error_type={} reason={}",
                            media_root_path, downloads_root_path, type(exc).__name__, safe_error_message(exc))
             raise _cloud_error("prepare_library", exc) from exc
+
+    async def _resolve_device_session(
+        self,
+        *,
+        web_cookie: str,
+        device_app: str,
+        submitted_device_cookie: str | None,
+        previous_config: dict,
+        operation: str,
+    ) -> tuple[str, str]:
+        previous_device_cookie = previous_config.get("device_cookie")
+        if not isinstance(previous_device_cookie, str):
+            previous_device_cookie = ""
+        previous_web_cookie = previous_config.get("web_cookie")
+        if not isinstance(previous_web_cookie, str):
+            previous_web_cookie = ""
+        previous_device_app = previous_config.get("device_app")
+        if previous_device_app not in DEVICE_APPS:
+            previous_device_app = DEFAULT_DEVICE_APP
+
+        pasted = bool(submitted_device_cookie) and submitted_device_cookie != previous_device_cookie
+        if pasted:
+            assert submitted_device_cookie is not None
+            device_cookie = submitted_device_cookie
+        else:
+            cleared = submitted_device_cookie == ""
+            web_cookie_changed = bool(web_cookie) and web_cookie != previous_web_cookie
+            reusable = (
+                not cleared
+                and bool(previous_device_cookie)
+                and not web_cookie_changed
+                and previous_device_app == device_app
+            )
+            device_cookie = previous_device_cookie
+            if reusable:
+                async with Cloud115Client(device_cookie) as client:
+                    if not await client.check_alive():
+                        reusable = False
+            if not reusable:
+                if not web_cookie:
+                    raise _error(
+                        operation,
+                        "invalid_config",
+                        "请填写 115 Web Cookie，或填写有效的 115 专用设备 Cookie",
+                    )
+                device_cookie = await exchange_web_cookie_for_device(
+                    web_cookie, device_app=device_app
+                )
+        async with Cloud115Client(device_cookie) as client:
+            if not await client.check_alive():
+                raise Cloud115AuthError("115 专用设备 Cookie 已失效")
+            return device_cookie, client.user_id
 
     def resolve_library_login(self, *, captured: JsonObject) -> PreparedLibraryLogin:
         values = _captured_cookie_values(captured, url=LOGIN_COOKIE_URL)

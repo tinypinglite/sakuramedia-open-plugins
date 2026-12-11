@@ -15,10 +15,14 @@ from src.plugins import PluginContext, PluginExtension, PluginRegistration
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_EXTENSION_KEY,
     ConfigField,
+    ConnectionHandle,
     JsonObject,
     LibraryHandle,
     LibraryLoginSpec,
+    LibraryMode,
+    PreparedConnection,
     PreparedLibrary,
+    PreparedLibraryConfig,
     PreparedLibraryLogin,
     ProviderOperationError,
     WebLoginLocalStorageCapture,
@@ -37,7 +41,11 @@ from .maintenance import (
 from .offline import GuangyapanOfflineDownloadComponent
 from .plugin_paths import plugin_root
 from .settings import GuangyapanProviderSettings
-from .storage import PROVIDER_KEY, GuangyapanStorageProvider
+from .storage import (
+    PROVIDER_KEY,
+    GuangyapanConnectionOperations,
+    GuangyapanStorageProvider,
+)
 
 PLUGIN_ID = "sakuramedia_guangyapan_provider"
 DISPLAY_NAME = "光鸭云盘"
@@ -125,11 +133,30 @@ LIBRARY_CONFIG_FIELDS = (
 )
 
 
+CONNECTION_CONFIG_FIELDS = (
+    LIBRARY_CONFIG_FIELDS[0],
+    LIBRARY_CONFIG_FIELDS[3],
+    LIBRARY_CONFIG_FIELDS[6],
+)
+
+MANAGED_LIBRARY_CONFIG_FIELDS = (
+    LIBRARY_CONFIG_FIELDS[1],
+    LIBRARY_CONFIG_FIELDS[2],
+    LIBRARY_CONFIG_FIELDS[4],
+    LIBRARY_CONFIG_FIELDS[5],
+)
+
+
 class GuangyapanMediaProviderBundle:
     provider_key = PROVIDER_KEY
     display_name = DISPLAY_NAME
+    connection_config_fields = CONNECTION_CONFIG_FIELDS
+    connection_login = LIBRARY_LOGIN
+    managed_library_config_fields = MANAGED_LIBRARY_CONFIG_FIELDS
     library_config_fields = LIBRARY_CONFIG_FIELDS
     library_login = LIBRARY_LOGIN
+    supports_external_scan = True
+    external_scan_config_fields = ()
     playback_deliveries = ("redirect", "proxy")
     merged_playback_format = "mp4"
 
@@ -137,11 +164,138 @@ class GuangyapanMediaProviderBundle:
         self.data_dir = Path(data_dir)
         self.downloads = GuangyapanOfflineDownloadComponent(data_dir=self.data_dir)
 
+    def prepare_connection(
+        self, *, submitted_config: JsonObject, previous: ConnectionHandle | None
+    ) -> PreparedConnection:
+        if not isinstance(submitted_config, dict):
+            raise _error("prepare_connection", "invalid_config", "光鸭配置无效")
+        unknown = set(submitted_config) - {field.key for field in CONNECTION_CONFIG_FIELDS}
+        if unknown:
+            raise _error("prepare_connection", "invalid_config", "光鸭连接配置字段无效")
+        previous_config = (
+            previous.connection_config
+            if previous is not None and isinstance(previous.connection_config, dict)
+            else {}
+        )
+        refresh_token = _text_field(submitted_config, previous_config, "refresh_token")
+        if not refresh_token:
+            raise _error("prepare_connection", "invalid_config", "请填写光鸭 refresh_token")
+        with GuangyapanClient(refresh_token) as client:
+            try:
+                account = client.user_me()
+                account_uid = str(account.get("sub") or "")
+                assets = client.assets()
+            except GuangyapanAuthError as exc:
+                raise _error(
+                    "prepare_connection",
+                    "authentication_failed",
+                    "光鸭 refresh_token 已失效，请重新获取",
+                ) from exc
+            except GuangyapanError as exc:
+                raise _error(
+                    "prepare_connection",
+                    "unavailable",
+                    "光鸭服务暂不可用，请稍后重试",
+                    retryable=True,
+                ) from exc
+        account_state = _describe_account(assets)
+        return PreparedConnection(
+            connection_config={
+                "refresh_token": refresh_token,
+                "account_uid": account_uid,
+                "account_state": account_state,
+            },
+            account_key=account_uid or None,
+            account_label=account_uid or None,
+        )
+
+    def resolve_connection_login(self, *, captured: JsonObject) -> PreparedLibraryLogin:
+        return self.resolve_library_login(captured=captured)
+
+    def build_connection_ops(
+        self, *, connection: ConnectionHandle
+    ) -> GuangyapanConnectionOperations:
+        return GuangyapanConnectionOperations(connection=connection)
+
     def prepare_library(
-        self, *, submitted_config: JsonObject, previous: LibraryHandle | None
-    ) -> PreparedLibrary:
+        self,
+        *,
+        submitted_config: JsonObject,
+        previous: LibraryHandle | None,
+        connection: ConnectionHandle | None = None,
+        library_mode: LibraryMode | None = None,
+    ) -> PreparedLibrary | PreparedLibraryConfig:
         if not isinstance(submitted_config, dict):
             raise _error("prepare_library", "invalid_config", "光鸭配置无效")
+        if connection is not None or library_mode is not None:
+            if library_mode == "external_scan":
+                return PreparedLibraryConfig(library_config=dict(submitted_config))
+            unknown = set(submitted_config) - {
+                field.key for field in MANAGED_LIBRARY_CONFIG_FIELDS
+            }
+            if unknown:
+                raise _error("prepare_library", "invalid_config", "光鸭配置字段无效")
+            refresh_token = (
+                (connection.connection_config or {}).get("refresh_token")
+                if connection is not None
+                else None
+            )
+            if not isinstance(refresh_token, str) or not refresh_token:
+                raise _error("prepare_library", "authentication_failed", "光鸭存储连接未登录")
+            previous_lib = (
+                previous.effective_library_config if previous is not None else {}
+            )
+            media_root_path = _normalise_directory_path(
+                submitted_config.get("media_root_path")
+                if submitted_config.get("media_root_path") is not None
+                else previous_lib.get("media_root_path")
+            )
+            downloads_root_path = _normalise_optional_directory_path(
+                _text_field(submitted_config, previous_lib, "downloads_root_path"),
+                label="光鸭下载目录",
+            )
+            with GuangyapanClient(refresh_token) as client:
+                try:
+                    media_root_id = client.resolve_path(media_root_path)
+                    downloads_root_id = (
+                        client.resolve_path(downloads_root_path)
+                        if downloads_root_path
+                        else ""
+                    )
+                except GuangyapanAuthError as exc:
+                    raise _error(
+                        "prepare_library",
+                        "authentication_failed",
+                        "光鸭 refresh_token 已失效，请重新获取",
+                    ) from exc
+                except GuangyapanError as exc:
+                    raise _error(
+                        "prepare_library",
+                        "unavailable",
+                        "光鸭服务暂不可用，请稍后重试",
+                        retryable=True,
+                    ) from exc
+            if not media_root_id:
+                raise _error(
+                    "prepare_library",
+                    "invalid_config",
+                    f"光鸭媒体目录不存在：{media_root_path}，请先在光鸭云盘里创建该目录",
+                )
+            if downloads_root_path and not downloads_root_id:
+                raise _error(
+                    "prepare_library",
+                    "invalid_config",
+                    f"光鸭下载目录不存在：{downloads_root_path}，请先在光鸭云盘里创建该目录",
+                )
+            return PreparedLibraryConfig(
+                library_config={
+                    "media_root_path": media_root_path,
+                    "downloads_root_path": downloads_root_path,
+                    "media_root_id": media_root_id,
+                    "downloads_root_id": downloads_root_id,
+                }
+            )
+
         unknown = set(submitted_config) - {field.key for field in LIBRARY_CONFIG_FIELDS}
         if unknown:
             raise _error("prepare_library", "invalid_config", "光鸭配置字段无效")

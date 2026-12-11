@@ -259,6 +259,8 @@ def cleanup_empty_media_dirs(
     roots: list[_Directory] = []
     media_roots: set[Path] = set()
     for library in _load_media_libraries():
+        if getattr(library, "library_mode", "managed") != "managed":
+            continue
         try:
             value = library.provider_config["media_root_path"]
             if not isinstance(value, str) or not value.strip() or "\x00" in value:

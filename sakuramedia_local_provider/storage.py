@@ -26,16 +26,23 @@ from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
     ClipArtifact,
+    ConnectionHandle,
+    ExternalScanEntry,
+    ExternalScanEntryKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
+    IndexedExternalMedia,
     JsonObject,
     LibraryHandle,
     MediaHandle,
     MediaTransferSource,
     PlaybackContext,
+    ProviderDiagnosticCheck,
+    ProviderDiagnosticReport,
     ProviderOperationError,
     ScanProgressCallback,
+    ScanRootSpec,
     StagedMedia,
     StorageSpaceUsage,
     ThumbnailGeneration,
@@ -44,6 +51,9 @@ from src.service.playback import media_metadata_probe_service
 
 from .common import (
     DOWNLOAD_SOURCE_REF_KIND,
+    EXTERNAL_MEDIA_REF_KIND,
+    EXTERNAL_SCAN_ROOT_REF_KIND,
+    EXTERNAL_SIDECAR_REF_KIND,
     IN_PLACE_MEDIA_REF_KIND,
     LOCAL_REF_VERSION,
     MANUAL_SOURCE_REF_KIND,
@@ -51,7 +61,11 @@ from .common import (
     FileIdentity,
     TranslatedErrors,
     ensure_under,
+    external_entry_ref,
+    external_media_ref,
+    external_scan_root_ref,
     in_place_ref,
+    is_external_media_ref,
     is_in_place_ref,
     is_strict_int,
     manual_source_ref,
@@ -99,12 +113,176 @@ _VIDEO_SUFFIXES = frozenset(
         ".mpeg", ".mpg", ".mts", ".ogv", ".rm", ".rmvb", ".ts", ".webm", ".wmv",
     }
 )
+_SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub"})
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
+_SKIPPED_SYSTEM_DIR_NAMES = frozenset(
+    {"@eaDir", "#recycle", ".@__thumb", "$RECYCLE.BIN", "System Volume Information"}
+)
+_SKIPPED_ROOT_PSEUDO_DIRS = frozenset({"proc", "sys", "dev", "run"})
 
 _last_journal_prune_at: float = float("-inf")
 
 
 def _is_video(name: str) -> bool:
     return Path(name).suffix.lower() in _VIDEO_SUFFIXES
+
+
+def _classify_scan_kind(name: str) -> ExternalScanEntryKind:
+    suffix = Path(name).suffix.lower()
+    if suffix in _VIDEO_SUFFIXES:
+        return "video"
+    if suffix in _SUBTITLE_SUFFIXES:
+        return "subtitle"
+    if suffix == ".nfo":
+        return "nfo"
+    if suffix in _IMAGE_SUFFIXES:
+        return "image"
+    return "other"
+
+
+class LocalConnectionOperations(TranslatedErrors):
+    """本地存储连接级操作：目录树浏览、空间统计与连通性诊断。"""
+
+    def __init__(
+        self, *, connection: ConnectionHandle, i18n: object | None = None
+    ) -> None:
+        self.translations = Translator(i18n)
+        self.connection = connection
+        raw_allowed = (connection.connection_config or {}).get("allowed_root_path")
+        self.allowed_root: Path | None = None
+        if isinstance(raw_allowed, str) and raw_allowed.strip():
+            try:
+                self.allowed_root = normalize_root_path(raw_allowed)
+            except (ValueError, OSError) as exc:
+                raise self._error(
+                    "build_connection_ops", "invalid_config", "storage.error.invalid_library_path"
+                ) from exc
+
+    def _resolve_browse_dir(self, parent_ref: JsonObject | None) -> Path:
+        base = self.allowed_root or Path("/")
+        if parent_ref is None:
+            return base
+        if not isinstance(parent_ref, dict):
+            raise self._error("browse", "source_not_found", "storage.error.invalid_source")
+        raw_path = parent_ref.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise self._error("browse", "source_not_found", "storage.error.invalid_source")
+        try:
+            target = normalize_root_path(raw_path)
+            if self.allowed_root is not None:
+                target.relative_to(self.allowed_root)
+            reject_symlink_components(target)
+        except (ValueError, OSError) as exc:
+            raise self._error("browse", "source_not_found", "storage.error.invalid_source") from exc
+        if not target.is_dir():
+            raise self._error("browse", "source_not_found", "storage.error.invalid_source")
+        return target
+
+    def browse(
+        self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
+    ) -> BrowsePage:
+        target = self._resolve_browse_dir(parent_ref)
+        offset = 0
+        if cursor is not None:
+            try:
+                offset = int(cursor)
+            except ValueError as exc:
+                raise self._error("browse", "invalid_config", "storage.error.invalid_cursor") from exc
+            if offset < 0:
+                raise self._error("browse", "invalid_config", "storage.error.invalid_cursor")
+        try:
+            children = sorted(
+                target.iterdir(),
+                key=lambda item: (item.name.casefold(), item.name),
+            )
+        except OSError as exc:
+            raise self._error(
+                "browse", "unavailable", "storage.error.browse_failed", retryable=True
+            ) from exc
+        entries: list[BrowseEntry] = []
+        is_fs_root = target == Path("/")
+        for child in children:
+            if is_fs_root and child.name in _SKIPPED_ROOT_PSEUDO_DIRS:
+                continue
+            if child.name in _SKIPPED_SYSTEM_DIR_NAMES or child.name.startswith(".Trash"):
+                continue
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                entries.append(
+                    BrowseEntry(
+                        source_ref=external_scan_root_ref(str(child)),
+                        name=child.name,
+                        entry_type="directory",
+                        size_bytes=None,
+                        modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
+                        is_video=False,
+                    )
+                )
+            elif stat.S_ISREG(st.st_mode):
+                entries.append(
+                    BrowseEntry(
+                        source_ref=external_entry_ref(str(target), child.name),
+                        name=child.name,
+                        entry_type="file",
+                        size_bytes=st.st_size,
+                        modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
+                        is_video=_is_video(child.name),
+                    )
+                )
+        entries.sort(key=lambda e: (0 if e.entry_type == "directory" else 1, e.name.casefold()))
+        page_items = tuple(entries[offset : offset + limit])
+        next_cursor = str(offset + limit) if offset + limit < len(entries) else None
+        return BrowsePage(entries=page_items, next_cursor=next_cursor)
+
+    def get_space_usage(self) -> StorageSpaceUsage | None:
+        target = self.allowed_root
+        if target is None or not target.exists():
+            return None
+        try:
+            usage = shutil.disk_usage(target)
+        except OSError:
+            return None
+        return StorageSpaceUsage(usage.total, usage.used, usage.free)
+
+    def test_connection(self) -> ProviderDiagnosticReport:
+        if self.allowed_root is None:
+            return ProviderDiagnosticReport(
+                status="ok",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="root",
+                        status="ok",
+                        code="ok",
+                        message="本地存储连接正常（未限制根目录）",
+                    ),
+                ),
+            )
+        if not self.allowed_root.is_dir():
+            return ProviderDiagnosticReport(
+                status="failed",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="root",
+                        status="failed",
+                        code="source_not_found",
+                        message=f"本地根目录不存在：{self.allowed_root}",
+                    ),
+                ),
+            )
+        return ProviderDiagnosticReport(
+            status="ok",
+            checks=(
+                ProviderDiagnosticCheck(
+                    key="root",
+                    status="ok",
+                    code="ok",
+                    message=f"本地根目录可访问：{self.allowed_root}",
+                ),
+            ),
+        )
 
 
 def _log_skipped_entry(
@@ -217,19 +395,216 @@ class LocalStorageProvider(TranslatedErrors):
         self, *, library: LibraryHandle, data_dir: Path, i18n: object | None = None
     ) -> None:
         self.translations = Translator(i18n)
-        config = library.provider_config
-        if not isinstance(config, dict):
+        self.library = library
+        self.library_mode = getattr(library, "library_mode", "managed")
+        conn_cfg = library.effective_connection_config
+        lib_cfg = library.effective_library_config
+        if not isinstance(lib_cfg, dict):
             raise self._error("build_storage", "invalid_config", "storage.error.invalid_config")
+        self.allowed_root: Path | None = None
+        raw_allowed = conn_cfg.get("allowed_root_path") if isinstance(conn_cfg, dict) else None
+        if isinstance(raw_allowed, str) and raw_allowed.strip():
+            try:
+                self.allowed_root = normalize_root_path(raw_allowed)
+            except (ValueError, OSError) as exc:
+                raise self._error(
+                    "build_storage", "invalid_config", "storage.error.invalid_library_path"
+                ) from exc
         try:
-            self.media_root = normalize_root_path(config.get("media_root_path"))
-            self.manual_import_root = normalize_root_path(config.get("manual_import_root_path"))
             self.data_dir = normalize_root_path(str(data_dir))
             self.operation_dir = self.data_dir / "operations"
             reject_symlink_components(self.operation_dir, include_leaf=False)
+            if self.library_mode == "external_scan":
+                self.media_root = self.allowed_root or self.data_dir
+                self.manual_import_root = self.allowed_root or self.data_dir
+            else:
+                self.media_root = normalize_root_path(lib_cfg.get("media_root_path"))
+                self.manual_import_root = normalize_root_path(
+                    lib_cfg.get("manual_import_root_path")
+                )
         except (ValueError, OSError) as exc:
             raise self._error(
                 "build_storage", "invalid_config", "storage.error.invalid_library_path"
             ) from exc
+
+    # ------------------------------------------------------------------
+    # 外部只读扫描原语（StorageExternalScanProvider）
+    # ------------------------------------------------------------------
+
+    def _resolve_external_root(self, root_ref: JsonObject, *, operation: str) -> Path:
+        if not isinstance(root_ref, dict):
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        raw_path = root_ref.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        try:
+            target = normalize_root_path(raw_path)
+            if self.allowed_root is not None:
+                target.relative_to(self.allowed_root)
+            reject_symlink_components(target)
+        except (ValueError, OSError) as exc:
+            raise self._error(operation, "invalid_config", "storage.error.invalid_library_path") from exc
+        return target
+
+    def validate_scan_roots(
+        self, *, scan_roots: tuple[ScanRootSpec, ...]
+    ) -> tuple[ScanRootSpec, ...]:
+        op = "validate_scan_roots"
+        resolved_paths: list[Path] = []
+        normalized: list[ScanRootSpec] = []
+        for spec in scan_roots:
+            target = self._resolve_external_root(spec.root_ref, operation=op)
+            if not target.is_dir():
+                raise self._error(op, "source_not_found", "storage.error.invalid_library_path")
+            for existing in resolved_paths:
+                if paths_overlap(existing, target):
+                    raise self._error(op, "invalid_config", "storage.error.invalid_library_path")
+            resolved_paths.append(target)
+            normalized.append(
+                ScanRootSpec(
+                    root_key=spec.root_key,
+                    root_ref=external_scan_root_ref(str(target)),
+                    display_path=str(target),
+                )
+            )
+        return tuple(normalized)
+
+    def check_scan_root_available(self, *, root_ref: JsonObject) -> None:
+        op = "check_scan_root_available"
+        target = self._resolve_external_root(root_ref, operation=op)
+        if not target.is_dir():
+            raise self._error(op, "source_not_found", "storage.error.invalid_source")
+        try:
+            next(target.iterdir(), None)
+        except OSError as exc:
+            raise self._error(op, "unavailable", "storage.error.browse_failed", retryable=True) from exc
+
+    def scan_external_root(
+        self,
+        *,
+        root_ref: JsonObject,
+        progress_callback: ScanProgressCallback | None = None,
+    ) -> tuple[ExternalScanEntry, ...]:
+        op = "scan_external_root"
+        root = self._resolve_external_root(root_ref, operation=op)
+        if not root.is_dir():
+            raise self._error(op, "source_not_found", "storage.error.invalid_source")
+        root_str = str(root)
+        results: list[ExternalScanEntry] = []
+        stack: list[Path] = []
+        try:
+            stack.extend(root.iterdir())
+        except OSError as exc:
+            raise self._error(op, "unavailable", "storage.error.browse_failed", retryable=True) from exc
+
+        scanned = 0
+        while stack:
+            current = stack.pop()
+            if (
+                current.name in _SKIPPED_SYSTEM_DIR_NAMES
+                or current.name.startswith(".Trash")
+            ):
+                continue
+            try:
+                st = current.stat(follow_symlinks=False)
+            except OSError as exc:
+                _log_skipped_entry(op, current, posix_relative(current, root), exc)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    stack.extend(current.iterdir())
+                except OSError as exc:
+                    _log_skipped_entry(op, current, posix_relative(current, root), exc)
+            elif stat.S_ISREG(st.st_mode):
+                kind = _classify_scan_kind(current.name)
+                if kind == "other":
+                    continue
+                rel = posix_relative(current, root)
+                scanned += 1
+                results.append(
+                    ExternalScanEntry(
+                        source_ref=external_entry_ref(root_str, rel),
+                        relative_path=rel,
+                        name=current.name,
+                        kind=kind,
+                        size_bytes=st.st_size,
+                        modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
+                        external_file_id=f"{st.st_dev}:{st.st_ino}",
+                    )
+                )
+                if progress_callback is not None and scanned % 200 == 0:
+                    progress_callback({"current": scanned, "total": 0, "text": f"已扫描 {scanned} 个本地文件"})
+        results.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
+        return tuple(results)
+
+    def index_external_media(
+        self, *, entry: ExternalScanEntry, probe_metadata: bool = True
+    ) -> IndexedExternalMedia:
+        op = "index_external_media"
+        path, root_str, rel, identity = self._resolve_external_entry_ref(
+            entry.source_ref, operation=op
+        )
+        duration_seconds: int | None = None
+        resolution: str | None = None
+        video_info: JsonObject | None = None
+        if probe_metadata:
+            try:
+                probed = _probe_media_file(path)
+                if probed is not None:
+                    duration_seconds = getattr(probed, "duration_seconds", None)
+                    resolution = getattr(probed, "resolution", None)
+                    video_info = getattr(probed, "video_info", None)
+            except Exception as exc:
+                logger.warning("Local external media probe failed path={} detail={}", path, exc)
+        return IndexedExternalMedia(
+            storage_ref=external_media_ref(root_str, rel, identity),
+            size_bytes=identity.size,
+            duration_seconds=duration_seconds,
+            video_info=video_info,
+            resolution=resolution,
+            external_file_id=f"{identity.dev}:{identity.ino}",
+        )
+
+    def read_sidecar_bytes(self, *, source_ref: JsonObject, max_bytes: int) -> bytes:
+        op = "read_sidecar_bytes"
+        path, _, _, identity = self._resolve_external_entry_ref(source_ref, operation=op)
+        if identity.size > max_bytes:
+            raise self._error(op, "unsupported", "storage.error.import_file_too_large")
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(max_bytes + 1)
+        except OSError as exc:
+            raise self._error(op, "unavailable", "storage.error.import_source_read_failed", retryable=True) from exc
+        if len(data) > max_bytes:
+            raise self._error(op, "unsupported", "storage.error.import_file_too_large")
+        return data
+
+    def _resolve_external_entry_ref(
+        self, ref: JsonObject, *, operation: str
+    ) -> tuple[Path, str, str, FileIdentity]:
+        if (
+            not isinstance(ref, dict)
+            or ref.get("version") != LOCAL_REF_VERSION
+            or ref.get("kind") not in {EXTERNAL_SIDECAR_REF_KIND, EXTERNAL_MEDIA_REF_KIND}
+        ):
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        raw_root = ref.get("root_path")
+        raw_rel = ref.get("relative_path")
+        if not isinstance(raw_root, str) or not isinstance(raw_rel, str):
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        try:
+            root = normalize_root_path(raw_root)
+            if self.allowed_root is not None:
+                root.relative_to(self.allowed_root)
+            parts = relative_parts(raw_rel)
+            rel = "/".join(parts)
+            target = root.joinpath(*parts)
+            ensure_under(target, root)
+            reject_symlink_components(target)
+            identity = FileIdentity.from_path(target)
+        except (ValueError, OSError) as exc:
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source") from exc
+        return target, str(root), rel, identity
 
     # ------------------------------------------------------------------
     # 空间查询与有效性对账
@@ -401,6 +776,11 @@ class LocalStorageProvider(TranslatedErrors):
         return result
 
     def _media_path(self, media: MediaHandle, *, operation: str) -> Path:
+        if is_external_media_ref(media.storage_ref):
+            path, _, _, _ = self._resolve_external_entry_ref(
+                media.storage_ref, operation=operation
+            )
+            return path
         if is_in_place_ref(media.storage_ref):
             path, _ = self._path_from_ref(
                 media.storage_ref,
@@ -1120,6 +1500,8 @@ class LocalStorageProvider(TranslatedErrors):
         self._write_journal(updated, operation=op)
 
     def delete_media(self, *, media: MediaHandle) -> None:
+        if is_external_media_ref(media.storage_ref):
+            raise self._error("delete_media", "unsupported", "storage.error.media_undeletable")
         if is_in_place_ref(media.storage_ref):
             return
         path, _ = self._path_from_ref(
@@ -1163,7 +1545,7 @@ class LocalStorageProvider(TranslatedErrors):
             or source._media != media
         ):
             raise self._error(op, "invalid_config", "storage.error.transfer_source_mismatch")
-        if is_in_place_ref(media.storage_ref):
+        if is_in_place_ref(media.storage_ref) or is_external_media_ref(media.storage_ref):
             return
         try:
             source._ensure_open()

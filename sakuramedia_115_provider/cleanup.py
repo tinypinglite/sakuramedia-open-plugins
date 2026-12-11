@@ -235,7 +235,10 @@ def _load_media_libraries() -> tuple[Any, ...]:
 
     return tuple(
         MediaLibrary.select()
-        .where(MediaLibrary.provider_key == PROVIDER_KEY)
+        .where(
+            MediaLibrary.provider_key == PROVIDER_KEY,
+            MediaLibrary.library_mode == "managed",
+        )
         .order_by(MediaLibrary.id.asc())
     )
 
