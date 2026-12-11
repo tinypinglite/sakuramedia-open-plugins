@@ -122,3 +122,38 @@ def test_local_connection_ops_and_external_scan_lifecycle(tmp_path):
         storage.delete_media(media=media_handle)
     assert del_err.value.code == "unsupported"
     assert moved_video.is_file()
+
+
+def test_local_external_media_probe_exception_does_not_crash(tmp_path, monkeypatch):
+    from sakuramedia_local_provider import storage as local_storage_mod
+
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    bad_video = scan_dir / "corrupt.mp4"
+    bad_video.write_bytes(b"not-a-valid-mp4")
+
+    bundle = LocalMediaProviderBundle(data_dir=tmp_path / "data")
+    conn = ConnectionHandle(
+        connection_id=1,
+        provider_key="local",
+        connection_config={},
+        account_key=None,
+    )
+    library = LibraryHandle(
+        library_id=11,
+        provider_key="local",
+        provider_config={},
+        library_mode="external_scan",
+        library_config={},
+        connection=conn,
+    )
+    storage = bundle.build_storage(library=library)
+    entries = storage.scan_external_root(root_ref=external_scan_root_ref(str(scan_dir)))
+
+    def _boom(_path):
+        raise RuntimeError("corrupt container")
+
+    monkeypatch.setattr(local_storage_mod, "_probe_media_file", _boom)
+    indexed = storage.index_external_media(entry=entries[0], probe_metadata=True)
+    assert indexed.storage_ref["kind"] == "external_local_path"
+    assert indexed.duration_seconds is None

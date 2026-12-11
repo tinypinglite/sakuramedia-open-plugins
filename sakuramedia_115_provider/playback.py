@@ -356,7 +356,8 @@ class Cloud115Playback:
         storage_ref = media.storage_ref
         if (
             not isinstance(storage_ref, dict)
-            or storage_ref.get("kind") != "cloud115_media"
+            or storage_ref.get("kind")
+            not in {"cloud115_media", "cloud115_external_media"}
         ):
             raise _provider_error(
                 operation,

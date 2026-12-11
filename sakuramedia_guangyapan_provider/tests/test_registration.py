@@ -19,7 +19,7 @@ def test_registration_declares_provider(tmp_path: Path) -> None:
 
     assert registration.host_api_version == manifest["host_api_version"]
     assert manifest["version"] == "0.1.9"
-    assert manifest["host_api_version"] == 20
+    assert manifest["host_api_version"] == 21
     assert extension.key == MEDIA_PROVIDER_EXTENSION_KEY
     assert bundle.provider_key == "guangyapan"
     assert bundle.playback_deliveries == ("redirect", "proxy")

@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import pytest
 
 from sakuramedia_115_provider import storage as storage_mod
-from sakuramedia_115_provider.cloud115 import Cloud115DirectoryInfo, Cloud115Entry
+from sakuramedia_115_provider.cloud115 import (
+    Cloud115DirectoryInfo,
+    Cloud115Entry,
+    Cloud115SpaceUsage,
+)
+from sakuramedia_115_provider.playback import Cloud115Playback
 from sakuramedia_115_provider.plugin import Cloud115MediaProviderBundle
 from sakuramedia_115_provider.settings import Cloud115ProviderSettings
 from src.plugins.provider_protocol import (
@@ -37,6 +42,16 @@ def test_cloud115_external_scan_readonly_and_sidecar(tmp_path, monkeypatch):
 
         async def check_alive(self) -> bool:
             return True
+
+        async def space_usage(self) -> Cloud115SpaceUsage:
+            return Cloud115SpaceUsage(total_bytes=10000, used_bytes=3000, free_bytes=7000)
+
+        async def get_video_metadata(self, pickcode: str):
+            assert pickcode == "pc1"
+            return {
+                "container": {"duration_seconds": 3600},
+                "video": {"width": 1920, "height": 1080},
+            }
 
         async def directory_info(self, cid: str) -> Cloud115DirectoryInfo:
             if cid == "100":
@@ -80,6 +95,8 @@ def test_cloud115_external_scan_readonly_and_sidecar(tmp_path, monkeypatch):
     )
     ops = bundle.build_connection_ops(connection=conn)
     assert ops.test_connection().status == "ok"
+    space = ops.get_space_usage()
+    assert space is not None and space.free_bytes == 7000
 
     library = LibraryHandle(
         library_id=5,
@@ -127,10 +144,29 @@ def test_cloud115_external_scan_readonly_and_sidecar(tmp_path, monkeypatch):
     assert by_rel["SSIS-001/SSIS-001.mp4"].content_sha1 == "a" * 40
 
     indexed = storage.index_external_media(
-        entry=by_rel["SSIS-001/SSIS-001.mp4"], probe_metadata=False
+        entry=by_rel["SSIS-001/SSIS-001.mp4"], probe_metadata=True
     )
     assert indexed.storage_ref["kind"] == "cloud115_external_media"
     assert indexed.storage_ref["read_only"] is True
+    assert indexed.duration_seconds == 3600
+    assert indexed.resolution == "1920x1080"
+    assert indexed.video_info is not None
+
+    # 115 播放层必须接受 cloud115_external_media
+    assert (
+        Cloud115Playback._pickcode(
+            MediaHandle(
+                media_id=10,
+                library=library,
+                storage_ref=indexed.storage_ref,
+                file_name="SSIS-001.mp4",
+                file_size_bytes=10240,
+                duration_seconds=3600,
+            ),
+            operation="playback",
+        )
+        == "pc1"
+    )
 
     raw_nfo = storage.read_sidecar_bytes(
         source_ref=by_rel["SSIS-001/movie.nfo"].source_ref, max_bytes=1024

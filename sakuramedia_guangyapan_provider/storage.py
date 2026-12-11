@@ -116,7 +116,7 @@ _VIDEO_SUFFIXES = frozenset(
         ".mpg", ".mts", ".rm", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
     }
 )
-_SUBTITLE_SUFFIXES = frozenset({".srt"})
+_SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub"})
 
 
 # ---------------------------------------------------------------- ref 工具
@@ -348,8 +348,8 @@ class GuangyapanConnectionOperations:
         except (TypeError, ValueError) as exc:
             raise _error("browse", "invalid_config", "浏览游标无效") from exc
         try:
-            items, has_more = self._client.list_dir(
-                parent_id, page_no=page, page_size=limit
+            items, total = self._client.list_files(
+                parent_id=parent_id, page=page, page_size=limit
             )
         except GuangyapanError as exc:
             raise _cloud_error("browse", exc) from exc
@@ -357,21 +357,30 @@ class GuangyapanConnectionOperations:
             GuangyapanStorageProvider._browse_entry(item, parent_id=parent_id)
             for item in items
         )
-        return BrowsePage(entries=entries, next_cursor=str(page + 1) if has_more else None)
+        consumed = page * limit + len(items)
+        next_cursor = str(page + 1) if items and consumed < total else None
+        return BrowsePage(entries=entries, next_cursor=next_cursor)
 
     def get_space_usage(self) -> StorageSpaceUsage | None:
         try:
             assets = self._client.assets()
         except GuangyapanError as exc:
             raise _cloud_error("get_space_usage", exc) from exc
-        total = assets.get("totalCapacity")
-        used = assets.get("usedCapacity")
-        if not isinstance(total, int) or not isinstance(used, int):
+        total = assets.get("totalSpaceSize")
+        used = assets.get("usedSpaceSize")
+        total_bytes = int(total) if isinstance(total, (int, float)) and total > 0 else None
+        used_bytes = int(used) if isinstance(used, (int, float)) and used >= 0 else None
+        if total_bytes is None and used_bytes is None:
             return None
+        free_bytes = (
+            max(0, total_bytes - used_bytes)
+            if total_bytes is not None and used_bytes is not None
+            else None
+        )
         return StorageSpaceUsage(
-            total_bytes=total,
-            used_bytes=used,
-            free_bytes=max(0, total - used),
+            total_bytes=total_bytes,
+            used_bytes=used_bytes,
+            free_bytes=free_bytes,
         )
 
     def test_connection(self) -> ProviderDiagnosticReport:
@@ -546,23 +555,16 @@ class GuangyapanStorageProvider:
         resolution: str | None = None
         video_info: JsonObject | None = None
         if probe_metadata and entry.size_bytes > 0:
-            try:
-                with self._reader(
-                    file_id,
-                    file_size=entry.size_bytes,
-                    max_fetched_bytes=_PROBE_MAX_FETCHED_BYTES,
-                ) as reader:
-                    probed = _probe_video(reader)
-                    if probed is not None:
-                        duration = getattr(probed, "duration_seconds", None)
-                        resolution = getattr(probed, "resolution", None)
-                        video_info = getattr(probed, "video_info", None)
-            except (GuangyapanReadBudgetExceeded, GuangyapanRateLimitError, GuangyapanError, Exception) as exc:
-                logger.warning(
-                    "Guangyapan external media probe deferred file_id={} detail={}",
-                    file_id,
-                    exc,
-                )
+            probed = self._probe_or_empty(file_id, size_bytes=entry.size_bytes)
+            raw_duration = probed.get("duration_seconds")
+            if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+                duration = int(raw_duration)
+            raw_res = probed.get("resolution")
+            if isinstance(raw_res, str) and raw_res:
+                resolution = raw_res
+            raw_info = probed.get("video_info")
+            if isinstance(raw_info, dict) and raw_info:
+                video_info = raw_info
         return IndexedExternalMedia(
             storage_ref=storage_ref,
             size_bytes=entry.size_bytes,

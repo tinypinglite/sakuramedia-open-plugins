@@ -555,7 +555,7 @@ class LocalStorageProvider(TranslatedErrors):
                     resolution = getattr(probed, "resolution", None)
                     video_info = getattr(probed, "video_info", None)
             except Exception as exc:
-                logger.warning("Local external media probe failed path={} detail={}", path, exc)
+                logger.warning("Local external media probe failed path=%s detail=%s", path, exc)
         return IndexedExternalMedia(
             storage_ref=external_media_ref(root_str, rel, identity),
             size_bytes=identity.size,

@@ -33,7 +33,14 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
             return {"sub": "gy-user-1"}
 
         def assets(self):
-            return {"totalCapacity": 10000, "usedCapacity": 3000}
+            return {"totalSpaceSize": 10000, "usedSpaceSize": 3000}
+
+        def list_files(self, *, parent_id: str, page: int = 0, page_size: int = 100):
+            assert parent_id == ""
+            return (
+                [{"fileId": "dir-root", "parentId": "", "fileName": "外部目录", "resType": 2}],
+                1,
+            )
 
         def file_detail(self, file_id: str):
             if file_id == "dir-root":
@@ -71,6 +78,13 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
                         "resType": 1,
                         "fileSize": 512,
                     },
+                    {
+                        "fileId": "f-sub",
+                        "parentId": "dir-m",
+                        "fileName": "ABP-100.ass",
+                        "resType": 1,
+                        "fileSize": 256,
+                    },
                 ],
                 False,
             )
@@ -88,6 +102,16 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
         ).LibraryTree(tuple(client.list_all()[0])),
     )
 
+    monkeypatch.setattr(
+        storage_mod,
+        "_probe_video",
+        lambda *, reader_factory: {
+            "duration_seconds": 1800,
+            "resolution": "1920x1080",
+            "video_info": {"duration": 1800, "resolution": {"width": 1920, "height": 1080}},
+        },
+    )
+
     bundle = GuangyapanMediaProviderBundle(data_dir=tmp_path)
     conn = ConnectionHandle(
         connection_id=1,
@@ -99,6 +123,9 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
     assert ops.test_connection().status == "ok"
     space = ops.get_space_usage()
     assert space is not None and space.free_bytes == 7000
+    browse_page = ops.browse(parent_ref=None, cursor=None, limit=50)
+    assert [e.name for e in browse_page.entries] == ["外部目录"]
+    assert browse_page.next_cursor is None
 
     library = LibraryHandle(
         library_id=2,
@@ -129,15 +156,20 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
         "ABP-100/ABP-100.mp4",
         "ABP-100/movie.nfo",
         "ABP-100/poster.jpg",
+        "ABP-100/ABP-100.ass",
     }
+    assert by_rel["ABP-100/ABP-100.ass"].kind == "subtitle"
     assert by_rel["ABP-100/ABP-100.mp4"].content_md5 == "a" * 32
     assert by_rel["ABP-100/ABP-100.mp4"].content_gcid == "B" * 40
 
     indexed = storage.index_external_media(
-        entry=by_rel["ABP-100/ABP-100.mp4"], probe_metadata=False
+        entry=by_rel["ABP-100/ABP-100.mp4"], probe_metadata=True
     )
     assert indexed.storage_ref["kind"] == "guangyapan_external_media"
     assert indexed.storage_ref["read_only"] is True
+    assert indexed.duration_seconds == 1800
+    assert indexed.resolution == "1920x1080"
+    assert indexed.video_info is not None
 
     # delete_media 严禁将外部文件移入回收站！
     media_handle = MediaHandle(

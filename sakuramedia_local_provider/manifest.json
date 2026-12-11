@@ -11,7 +11,7 @@
     "en": "Connects to local media folders and offers manual import, qBittorrent downloads, backend-proxied playback, thumbnails and clips."
   },
   "version": "0.2.21",
-  "host_api_version": 18,
+  "host_api_version": 21,
   "requires_python": ">=3.10,<3.11",
   "dependencies": [
     "qbittorrent-api>=2026.8.1",

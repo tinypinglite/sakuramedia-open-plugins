@@ -182,7 +182,7 @@ class Cloud115ConnectionOperations:
     def get_space_usage(self) -> StorageSpaceUsage | None:
         async def query():
             async with Cloud115Client(self._device_cookie) as client:
-                return await client.space_info()
+                return await client.space_usage()
 
         try:
             usage = run_sync(query())
@@ -457,10 +457,15 @@ class Cloud115StorageProvider:
                     async with Cloud115Client(self._device_cookie) as client:
                         return await self._probe_import_video_info(client, cloud_entry)
 
-                probed_duration, probed_info, probed_res = run_sync(probe())
-                duration = probed_duration
-                video_info = probed_info
-                resolution = probed_res
+                probed_info = run_sync(probe())
+                if isinstance(probed_info, dict):
+                    video_info = probed_info
+                    container = probed_info.get("container")
+                    if isinstance(container, dict):
+                        raw_duration = container.get("duration_seconds")
+                        if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+                            duration = int(raw_duration)
+                    resolution = _metadata_resolution(probed_info)
             except Exception as exc:
                 logger.warning(
                     "115 external media probe deferred fid={} detail={}",
