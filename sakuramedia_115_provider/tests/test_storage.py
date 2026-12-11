@@ -2385,3 +2385,163 @@ def test_resolve_merged_direct_uses_downurl_without_shared_pacing(
         )
     ]
     assert shared_queue == {"123456": 200.0}
+
+
+def test_probe_content_hashes_reads_storage_ref_without_network(monkeypatch, tmp_path) -> None:
+    class ForbiddenClient:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("valid sha1 in storage_ref must not call 115 API")
+
+    monkeypatch.setattr(storage, "Cloud115Client", ForbiddenClient)
+    provider = _scan_provider(tmp_path)
+    assert provider.supported_content_hashes == frozenset({"sha1"})
+
+    entry = Cloud115Entry(
+        "fid-1", "parent-1", "movie.mp4", False, 99, "ABCDEF0123456789ABCDEF0123456789ABCDEF01", "pc-1", 0, True
+    )
+    media = MediaHandle(
+        media_id=1,
+        library=provider.library,
+        storage_ref=storage._media_ref(entry),
+        file_name="movie.mp4",
+        file_size_bytes=99,
+        duration_seconds=0,
+    )
+
+    hashes = provider.probe_content_hashes(media=media)
+    assert hashes is not None
+    assert hashes.content_sha1 == "abcdef0123456789abcdef0123456789abcdef01"
+    assert hashes.content_md5 is None
+    assert hashes.content_gcid is None
+
+
+def test_probe_content_hashes_falls_back_to_file_by_id_when_ref_lacks_sha1(
+    monkeypatch, tmp_path
+) -> None:
+    paced: list[tuple[bool, object]] = []
+
+    class LookupClient:
+        def __init__(
+            self, _cookie: str, *, batch_pacing: bool = False, transfer_state=None, **_kwargs
+        ) -> None:
+            paced.append((batch_pacing, transfer_state))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc) -> None:
+            return None
+
+        async def file_by_id(self, file_id: str) -> Cloud115Entry:
+            return Cloud115Entry(
+                file_id, "parent-1", "movie.mp4", False, 99, "F" * 40, "pc-1", 0, True
+            )
+
+    monkeypatch.setattr(storage, "Cloud115Client", LookupClient)
+    provider = _scan_provider(tmp_path)
+    entry = Cloud115Entry("fid-1", "parent-1", "movie.mp4", False, 99, None, "pc-1", 0, True)
+    media = MediaHandle(
+        media_id=1,
+        library=provider.library,
+        storage_ref=storage._media_ref(entry),
+        file_name="movie.mp4",
+        file_size_bytes=99,
+        duration_seconds=0,
+    )
+
+    hashes = provider.probe_content_hashes(media=media)
+    assert hashes is not None and hashes.content_sha1 == "f" * 40
+    assert paced == [(True, provider._transfer_state)]
+
+
+def test_open_transfer_source_falls_back_to_storage_ref_sha1_and_paces_reader(
+    monkeypatch, tmp_path
+) -> None:
+    paced: list[tuple[bool, object]] = []
+    reader_kwargs: list[dict] = []
+
+    class PacedClient(HashClient):
+        file_size_bytes = 99
+
+        def __init__(
+            self, _cookie: str, *, batch_pacing: bool = False, transfer_state=None, **_kwargs
+        ) -> None:
+            paced.append((batch_pacing, transfer_state))
+
+    class DummyReader:
+        def __init__(self, _url: str, **kwargs) -> None:
+            reader_kwargs.append(kwargs)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(storage, "Cloud115Client", PacedClient)
+    monkeypatch.setattr(storage, "Cloud115RangeReader", DummyReader)
+    provider = _scan_provider(tmp_path)
+    entry = Cloud115Entry(
+        "source-fid", "source-parent", "source.mp4", False, 99, "A" * 40, "source-pc", 0, True
+    )
+    media = MediaHandle(
+        media_id=1,
+        library=provider.library,
+        storage_ref=storage._media_ref(entry),
+        file_name="source.mp4",
+        file_size_bytes=99,
+        duration_seconds=0,
+        content_gcid="b" * 40,
+    )
+
+    with provider.open_transfer_source(media=media) as source:
+        assert source.info.content_sha1 == "a" * 40
+        assert source.info.content_gcid == "b" * 40
+        reader = source.open_reader()
+        reader.close()
+
+    assert paced == [(True, provider._transfer_state)]
+    assert reader_kwargs[0]["chunk_size"] == storage._TRANSFER_SOURCE_RANGE_CHUNK_BYTES
+    assert reader_kwargs[0]["max_fetched_bytes"] is None
+
+
+def test_stage_import_returns_content_sha1_when_valid(monkeypatch, tmp_path) -> None:
+    class ShaClient(FakeClient):
+        async def copy_files(self, _file_ids, *, parent_cid: str) -> None:
+            type(self).entries[parent_cid] = [
+                Cloud115Entry(
+                    "target-fid", parent_cid, "movie.mp4", False, 99, "A" * 40, "target-pc", 0, True
+                )
+            ]
+
+    async def ensure(_client, *, parent_cid: str, name: str) -> str:
+        cid = f"{parent_cid}/{name}"
+        ShaClient.entries.setdefault(cid, [])
+        return cid
+
+    ShaClient.entries = {}
+    monkeypatch.setattr(storage, "Cloud115Client", ShaClient)
+    monkeypatch.setattr(storage, "find_or_create_subdir", ensure)
+    provider = _scan_provider(tmp_path)
+    source = ImportFile(
+        source_ref={
+            "version": 1,
+            "kind": "cloud115_entry",
+            "fid": "source-fid",
+            "parent_cid": "source-parent",
+            "pickcode": "source-pc",
+            "name": "movie.mp4",
+            "size_bytes": 99,
+            "sha1": "A" * 40,
+            "is_dir": False,
+        },
+        name="movie.mp4",
+        relative_path="movie.mp4",
+        size_bytes=99,
+        is_video=True,
+    )
+
+    staged = provider.stage_import_file(
+        source=source,
+        placement=ImportPlacement(relative_path="jav/ABC-001/movie.mp4"),
+        source_disposition="keep",
+        operation_key="import:sha",
+    )
+    assert staged.content_sha1 == "a" * 40

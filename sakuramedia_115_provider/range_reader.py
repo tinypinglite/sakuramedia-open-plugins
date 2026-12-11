@@ -12,6 +12,7 @@ from typing_extensions import Self
 from .exceptions import Cloud115RequestError
 
 _CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
+_RETRY_BACKOFFS = (0.5, 1.0)
 
 
 class Cloud115RangeReader:
@@ -102,46 +103,60 @@ class Cloud115RangeReader:
                 raise Cloud115RequestError("115 Range 读取超过预算")
             count = min(count, remaining)
         end = min(start + count, self._file_size) - 1
-        try:
-            if self._request_delay_range is not None:
+        max_attempts = len(_RETRY_BACKOFFS) + 1
+        body = b""
+        for attempt in range(max_attempts):
+            if attempt == 0 and self._request_delay_range is not None:
                 time.sleep(random.uniform(*self._request_delay_range))
-            with self._client.stream(
-                "GET",
-                self._url,
-                headers={"User-Agent": self._user_agent, "Range": f"bytes={start}-{end}"},
-            ) as response:
-                if response.status_code not in {200, 206}:
-                    raise Cloud115RequestError("115 Range 读取失败")
-                content_length = response.headers.get("Content-Length")
-                if remaining is not None and content_length:
-                    try:
-                        if int(content_length) > remaining:
-                            raise Cloud115RequestError("115 Range 读取超过预算")
-                    except ValueError:
-                        pass
-                body_buffer = bytearray()
-                for chunk in response.iter_bytes():
-                    if remaining is not None and len(body_buffer) + len(chunk) > remaining:
-                        raise Cloud115RequestError("115 Range 读取超过预算")
-                    body_buffer.extend(chunk)
-                body = bytes(body_buffer)
-                if response.status_code == 206:
-                    match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", "").strip())
-                    if match is None:
-                        raise Cloud115RequestError("115 Range 响应无效")
-                    actual_start, actual_end, actual_total = map(int, match.groups())
-                    if (
-                        actual_start != start
-                        or actual_end < actual_start
-                        or actual_end > end
-                        or actual_total != self._file_size
-                        or len(body) != actual_end - actual_start + 1
-                    ):
-                        raise Cloud115RequestError("115 Range 响应不一致")
-                elif start != 0 or len(body) != self._file_size:
-                    raise Cloud115RequestError("115 未正确支持 Range")
-        except httpx.RequestError as exc:
-            raise Cloud115RequestError("115 Range 网络读取失败") from exc
+            retry_5xx = False
+            try:
+                with self._client.stream(
+                    "GET",
+                    self._url,
+                    headers={"User-Agent": self._user_agent, "Range": f"bytes={start}-{end}"},
+                ) as response:
+                    if 500 <= response.status_code < 600 and attempt + 1 < max_attempts:
+                        retry_5xx = True
+                    else:
+                        if response.status_code not in {200, 206}:
+                            raise Cloud115RequestError("115 Range 读取失败")
+                        content_length = response.headers.get("Content-Length")
+                        if remaining is not None and content_length:
+                            try:
+                                if int(content_length) > remaining:
+                                    raise Cloud115RequestError("115 Range 读取超过预算")
+                            except ValueError:
+                                pass
+                        body_buffer = bytearray()
+                        for chunk in response.iter_bytes():
+                            if remaining is not None and len(body_buffer) + len(chunk) > remaining:
+                                raise Cloud115RequestError("115 Range 读取超过预算")
+                            body_buffer.extend(chunk)
+                        body = bytes(body_buffer)
+                        if response.status_code == 206:
+                            match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", "").strip())
+                            if match is None:
+                                raise Cloud115RequestError("115 Range 响应无效")
+                            actual_start, actual_end, actual_total = map(int, match.groups())
+                            if (
+                                actual_start != start
+                                or actual_end < actual_start
+                                or actual_end > end
+                                or actual_total != self._file_size
+                                or len(body) != actual_end - actual_start + 1
+                            ):
+                                raise Cloud115RequestError("115 Range 响应不一致")
+                        elif start != 0 or len(body) != self._file_size:
+                            raise Cloud115RequestError("115 未正确支持 Range")
+            except httpx.RequestError as exc:
+                if attempt + 1 < max_attempts:
+                    time.sleep(_RETRY_BACKOFFS[attempt])
+                    continue
+                raise Cloud115RequestError("115 Range 网络读取失败") from exc
+            if retry_5xx:
+                time.sleep(_RETRY_BACKOFFS[attempt])
+                continue
+            break
         if not body:
             raise Cloud115RequestError("115 Range 返回空数据")
         self._buffer = body

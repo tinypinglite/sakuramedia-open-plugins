@@ -342,7 +342,7 @@ class Cloud115Client:
     async def _pace_webapi(self, url: str) -> None:
         if not self._pace_webapi_requests:
             return
-        is_webapi = urlsplit(url).netloc == "webapi.115.com"
+        is_webapi = urlsplit(url).netloc in {"webapi.115.com", "proapi.115.com"}
         state = self._transfer_state
         with _WEBAPI_PACE_LOCK:
             now = time.monotonic()

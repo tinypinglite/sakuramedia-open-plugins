@@ -21,11 +21,13 @@ from src.plugins.provider_protocol import (
     BrowseEntry,
     BrowsePage,
     ClipArtifact,
+    ContentHashKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
     JsonObject,
     LibraryHandle,
+    MediaContentHashes,
     MediaHandle,
     MediaTransferSource,
     MediaTransferSourceInfo,
@@ -135,23 +137,22 @@ def _staged_media(
     duration_seconds: int | None,
     video_info: JsonObject | None,
     resolution: str | None,
+    content_sha1: str | None = None,
 ) -> StagedMedia:
-    """Build a staged result for both pre- and post-resolution v4 hosts."""
-    if "resolution" in getattr(StagedMedia, "__dataclass_fields__", {}):
-        return StagedMedia(
-            storage_ref=storage_ref,
-            receipt=receipt,
-            size_bytes=size_bytes,
-            duration_seconds=duration_seconds,
-            video_info=video_info,
-            resolution=resolution,
-        )
+    """Build a staged result across host StagedMedia contract revisions."""
+    fields = getattr(StagedMedia, "__dataclass_fields__", {})
+    kwargs: dict[str, Any] = {}
+    if "resolution" in fields:
+        kwargs["resolution"] = resolution
+    if "content_sha1" in fields:
+        kwargs["content_sha1"] = content_sha1
     return StagedMedia(
         storage_ref=storage_ref,
         receipt=receipt,
         size_bytes=size_bytes,
         duration_seconds=duration_seconds,
         video_info=video_info,
+        **kwargs,
     )
 
 
@@ -166,14 +167,17 @@ class _Cloud115TransferSource:
         self._provider = provider
         self._media = media
         self._entry = entry
+        media_sha1 = _valid_source_hash(getattr(media, "content_sha1", None), 40)
+        fallback_sha1 = _valid_source_hash(entry.sha1, 40)
         self.info = MediaTransferSourceInfo(
             file_name=media.file_name,
             size_bytes=media.file_size_bytes,
             content_md5=_valid_source_hash(
                 getattr(media, "content_md5", None), 32
             ),
-            content_sha1=_valid_source_hash(
-                getattr(media, "content_sha1", None), 40
+            content_sha1=media_sha1 or (fallback_sha1.lower() if fallback_sha1 is not None else None),
+            content_gcid=_valid_source_hash(
+                getattr(media, "content_gcid", None), 40
             ),
         )
 
@@ -183,6 +187,7 @@ class _Cloud115TransferSource:
             operation="open_transfer_source",
             max_fetched_bytes=None,
             chunk_size=_TRANSFER_SOURCE_RANGE_CHUNK_BYTES,
+            batch_pacing=True,
         )
 
     def assert_unchanged(self) -> None:
@@ -190,6 +195,7 @@ class _Cloud115TransferSource:
 
 
 class Cloud115StorageProvider:
+    supported_content_hashes: frozenset[ContentHashKind] = frozenset({"sha1"})
     def __init__(
         self,
         *,
@@ -761,6 +767,7 @@ class Cloud115StorageProvider:
                     self.library.library_id, operation_dir, target_entry.entry_id,
                     target_entry.parent_id, time.monotonic() - started)
         storage_ref = _media_ref(target_entry)
+        staged_sha1 = _valid_source_hash(target_entry.sha1, 40)
         return _staged_media(
             storage_ref=storage_ref,
             receipt={
@@ -777,7 +784,37 @@ class Cloud115StorageProvider:
             duration_seconds=duration_seconds,
             video_info=video_info,
             resolution=resolution,
+            content_sha1=staged_sha1.lower() if staged_sha1 is not None else None,
         )
+
+    def probe_content_hashes(self, *, media: MediaHandle) -> MediaContentHashes | None:
+        entry = _media_entry(media.storage_ref, operation="probe_content_hashes")
+        sha1 = _valid_source_hash(entry.sha1, 40)
+        if sha1 is not None:
+            return MediaContentHashes(content_sha1=sha1.lower())
+
+        async def fetch() -> Cloud115Entry:
+            async with Cloud115Client(
+                self._device_cookie,
+                batch_pacing=True,
+                transfer_state=self._transfer_state,
+            ) as client:
+                return await client.file_by_id(entry.entry_id)
+
+        try:
+            remote_entry = run_sync(fetch())
+        except Cloud115Error as exc:
+            logger.warning(
+                "115 内容哈希查询失败 library_id={} media_id={} fid={} error_type={} reason={}",
+                self.library.library_id,
+                media.media_id,
+                entry.entry_id,
+                type(exc).__name__,
+                safe_error_message(exc),
+            )
+            raise _cloud_error("probe_content_hashes", exc) from exc
+        remote_sha1 = _valid_source_hash(remote_entry.sha1, 40)
+        return MediaContentHashes(content_sha1=remote_sha1.lower()) if remote_sha1 else None
 
     def probe_video_info(self, *, media: MediaHandle) -> JsonObject | None:
         entry = _media_entry(media.storage_ref, operation="probe_video_info")
@@ -889,6 +926,8 @@ class Cloud115StorageProvider:
                     operation_dir=operation_dir,
                 )
             )
+        except ProviderOperationError:
+            raise
         except Cloud115Error as exc:
             logger.warning("115 操作失败 library_id={} operation={} operation_key={} target={} error_type={} reason={}",
                            self.library.library_id, "stage_transfer", operation_key, placement.relative_path, type(exc).__name__, safe_error_message(exc))
@@ -1829,11 +1868,16 @@ class Cloud115StorageProvider:
         max_fetched_bytes: int | None,
         request_delay_range: tuple[float, float] | None = None,
         chunk_size: int = 4 * 1024 * 1024,
+        batch_pacing: bool = False,
     ) -> Cloud115RangeReader:
         entry = _media_entry(media.storage_ref, operation=operation)
 
         async def resolve():
-            async with Cloud115Client(self._device_cookie) as client:
+            async with Cloud115Client(
+                self._device_cookie,
+                batch_pacing=batch_pacing,
+                transfer_state=self._transfer_state if batch_pacing else None,
+            ) as client:
                 return await client.get_download_url(
                     entry.pickcode,
                     user_agent=_BROWSER_USER_AGENT,

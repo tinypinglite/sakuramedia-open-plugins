@@ -83,3 +83,107 @@ def test_range_reader_delays_every_configured_request(monkeypatch) -> None:
     assert delays == [3.0, 3.0]
 
     reader.close()
+
+
+def test_range_reader_retries_transient_5xx_and_network_errors(monkeypatch) -> None:
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise httpx.ReadTimeout("timeout", request=request)
+        if attempts["count"] == 2:
+            return httpx.Response(502, request=request)
+        return httpx.Response(
+            206,
+            content=b"ok",
+            headers={"Content-Range": "bytes 0-1/2"},
+            request=request,
+        )
+
+    real_client = httpx.Client
+
+    def build_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(range_reader.httpx, "Client", build_client)
+    monkeypatch.setattr(range_reader.time, "sleep", sleeps.append)
+    reader = range_reader.Cloud115RangeReader(
+        "https://direct.example/file",
+        user_agent="fixed-ua",
+        file_size_bytes=2,
+        chunk_size=2,
+    )
+
+    assert reader.read(2) == b"ok"
+    assert attempts["count"] == 3
+    assert sleeps == [0.5, 1.0]
+    reader.close()
+
+
+def test_range_reader_exhausts_retries_and_avoids_double_delay_with_budget(
+    monkeypatch,
+) -> None:
+    sleeps: list[float] = []
+
+    def always_502(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, request=request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        range_reader.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(always_502), **kwargs),
+    )
+    monkeypatch.setattr(range_reader.random, "uniform", lambda _low, _high: 3.0)
+    monkeypatch.setattr(range_reader.time, "sleep", sleeps.append)
+
+    reader = range_reader.Cloud115RangeReader(
+        "https://direct.example/file",
+        user_agent="fixed-ua",
+        file_size_bytes=4,
+        chunk_size=2,
+        max_fetched_bytes=2,
+        request_delay_range=(2.0, 4.0),
+    )
+    with pytest.raises(Cloud115RequestError, match="读取失败"):
+        reader.read(2)
+    # 仅首轮前按 request_delay_range 休眠一次，后续两次重试只按 _RETRY_BACKOFFS 休眠
+    assert sleeps == [3.0, 0.5, 1.0]
+    assert reader.fetched_bytes == 0
+    reader.close()
+
+    sleeps.clear()
+    attempts = {"count": 0}
+
+    def timeout_then_ok(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise httpx.ReadTimeout("timeout", request=request)
+        return httpx.Response(
+            206,
+            content=b"xy",
+            headers={"Content-Range": "bytes 0-1/4"},
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        range_reader.httpx,
+        "Client",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(timeout_then_ok), **kwargs
+        ),
+    )
+    ok_reader = range_reader.Cloud115RangeReader(
+        "https://direct.example/file",
+        user_agent="fixed-ua",
+        file_size_bytes=4,
+        chunk_size=2,
+        max_fetched_bytes=2,
+        request_delay_range=(2.0, 4.0),
+    )
+    assert ok_reader.read(2) == b"xy"
+    assert ok_reader.fetched_bytes == 2
+    assert sleeps == [3.0, 0.5]
+    ok_reader.close()
