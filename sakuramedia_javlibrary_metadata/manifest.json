@@ -11,7 +11,7 @@
     "en": "Provides movie metadata, interaction stats and reviews from JavLibrary by movie number."
   },
   "version": "0.1.1",
-  "host_api_version": 19,
+  "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
   "dependencies": [

@@ -11,7 +11,7 @@
     "en": "Provides movie metadata from AVMOO by movie number and supports subscribed-actor movie list sync."
   },
   "version": "0.2.2",
-  "host_api_version": 19,
+  "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
   "dependencies": [],

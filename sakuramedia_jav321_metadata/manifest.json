@@ -10,8 +10,8 @@
     "zh-CN": "按番号从 JAV321 提供影片元数据（支持 DMM、MGS 素人与部分无码作品，含剧照与老片简介）。",
     "en": "Provides movie metadata from JAV321 by movie number, covering DMM, MGS amateur, and selected uncensored titles with plot images."
   },
-  "version": "0.1.0",
-  "host_api_version": 19,
+  "version": "0.1.0-beta.1",
+  "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
   "dependencies": [],

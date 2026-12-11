@@ -12,7 +12,7 @@ JavLibrary 页面没有剧情简介和系列字段，因此 `summary` 为空、`
 
 ## 环境要求
 
-- SakuraMedia 后端 Host API 19
+- SakuraMedia 后端 Host API 20
 - Python `>=3.10,<3.11`
 - `beautifulsoup4>=4.12,<5`
 

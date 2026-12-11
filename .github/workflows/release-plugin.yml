@@ -69,47 +69,56 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
       - uses: actions/download-artifact@v4
         with:
           name: plugin-package
           path: dist
-      - name: Unpack zip and load-test in backend image
+      - name: Unpack zip and load-test in backend host
         env:
           PLUGIN_ID: ${{ needs.validate.outputs.plugin_id }}
           HOST_API_VERSION: ${{ needs.validate.outputs.host_api_version }}
-          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
           ZIP_NAME: ${{ needs.validate.outputs.plugin_id }}-${{ needs.validate.outputs.version }}.zip
         run: |
           set -euo pipefail
-          plugin_dir="poc/plugins/$PLUGIN_ID"
+          plugin_dir="$PWD/poc/plugins/$PLUGIN_ID"
           mkdir -p "$plugin_dir"
           unzip -q "dist/$ZIP_NAME" -d "$plugin_dir"
-          # 依次尝试 latest 与最近的 beta 镜像，取第一个 Host API 不低于插件要求的。
-          # 测试版插件可能依赖尚未发布镜像的新 Host API：此时跳过镜像加载校验（源码测试仍是发版前置），
-          # 正式版则必须能在已发布镜像里加载通过。
+          # 优先使用已发布且 Host API 不低于插件要求的后端镜像；
+          # 若新 Host API 尚未发 Docker 镜像，直接拉取公开后端 main 源码做真实加载校验，
+          # 避免插件发版被迫等待后端先发镜像形成死锁。
           VERIFY_IMAGE=""
-          for candidate in "tinyping/sakuramediabe:latest" "tinyping/sakuramediabe:v0.17.2-beta.1"; do
-            image_api="$(docker run --rm --entrypoint python "$candidate" -c 'import src.plugins.extensions.metadata as meta; from src.plugins.contracts import HOST_API_VERSION; print(18 if HOST_API_VERSION == 19 and not hasattr(meta, "METADATA_SOURCE_V2_HOST_API_VERSION") else HOST_API_VERSION)' || echo 0)"
+          for candidate in "tinyping/sakuramediabe:latest"; do
+            image_api="$(docker run --rm --entrypoint python "$candidate" -c 'from src.plugins.contracts import HOST_API_VERSION; print(HOST_API_VERSION)' || echo 0)"
             if [ "${image_api:-0}" -ge "$HOST_API_VERSION" ]; then
               VERIFY_IMAGE="$candidate"
               break
             fi
           done
-          if [ -z "$VERIFY_IMAGE" ]; then
-            if [ "$PRERELEASE" = "true" ]; then
-              echo "::warning::没有已发布的后端镜像支持 Host API $HOST_API_VERSION，测试版跳过镜像加载校验"
-              exit 0
-            fi
-            echo "::error::没有已发布的后端镜像支持 Host API $HOST_API_VERSION，正式版必须通过镜像加载校验"
+          if [ -n "$VERIFY_IMAGE" ]; then
+            echo "Verifying $PLUGIN_ID (host_api=$HOST_API_VERSION) with image $VERIFY_IMAGE"
+            docker run --rm \
+              -e PYTHONPATH=/app -w /app \
+              --entrypoint python \
+              -v "$PWD/poc:/poc" \
+              -v "$PWD/.github/scripts/verify_plugin.py:/verify.py" \
+              "$VERIFY_IMAGE" /verify.py "$PLUGIN_ID"
+            exit 0
+          fi
+          echo "No published backend image supports Host API $HOST_API_VERSION; verifying against tinypinglite/sakuramediabe@main"
+          git clone --depth 1 https://github.com/tinypinglite/sakuramediabe.git backend-src
+          python -m pip install --quiet uv
+          uv sync --project backend-src --frozen --no-dev --python "$(command -v python)"
+          host_api="$(PYTHONPATH="$PWD/backend-src" uv run --project backend-src --no-sync python -c 'from src.plugins.contracts import HOST_API_VERSION; print(HOST_API_VERSION)')"
+          if [ "${host_api:-0}" -lt "$HOST_API_VERSION" ]; then
+            echo "::error::后端 main 源码的 Host API ($host_api) 仍低于插件要求 ($HOST_API_VERSION)"
             exit 1
           fi
-          echo "Verifying $PLUGIN_ID (host_api=$HOST_API_VERSION) with $VERIFY_IMAGE"
-          docker run --rm \
-            -e PYTHONPATH=/app -w /app \
-            --entrypoint python \
-            -v "$PWD/poc:/poc" \
-            -v "$PWD/.github/scripts/verify_plugin.py:/verify.py" \
-            "$VERIFY_IMAGE" /verify.py "$PLUGIN_ID"
+          VERIFY_PLUGINS_ROOT="$PWD/poc/plugins" \
+            PYTHONPATH="$PWD/backend-src" \
+            uv run --project backend-src --no-sync python .github/scripts/verify_plugin.py "$PLUGIN_ID"
 
   publish:
     needs: [validate, package, verify]

@@ -10,8 +10,8 @@
     "zh-CN": "按商品号从 FC2DB 提供 FC2 影片元数据（含女优、卖家与标签）。",
     "en": "Provides FC2 movie metadata from FC2DB by product number, including actors, seller, and tags."
   },
-  "version": "0.1.0",
-  "host_api_version": 19,
+  "version": "0.1.0-beta.1",
+  "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
   "dependencies": [],

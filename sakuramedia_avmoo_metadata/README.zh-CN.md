@@ -18,7 +18,7 @@
 
 ## 环境要求
 
-宿主需支持 `catalog.metadata_source` 插件扩展点与插件多语言基座（Host API 19 及以上）。
+宿主需支持 `catalog.metadata_source` 插件扩展点与插件多语言基座（Host API 20 及以上）。
 
 ## 安装
 
@@ -48,7 +48,7 @@
 
 ## 多语言 / i18n
 
-本插件声明 Host API 19，支持 `zh-CN` / `en`：
+本插件声明 Host API 20，支持 `zh-CN` / `en`：
 
 - 语言包放在 `i18n/zh-CN.json`、`i18n/en.json`。
 - 插件名、设置项标题和运行时错误文案都通过语言包提供。

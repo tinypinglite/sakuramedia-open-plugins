@@ -18,7 +18,7 @@ Provides movie metadata from AVMOO by movie number, and supports subscribed-acto
 
 ## Requirements
 
-The host must support the `catalog.metadata_source` plugin extension point and the plugin i18n foundation (Host API 19 or later).
+The host must support the `catalog.metadata_source` plugin extension point and the plugin i18n foundation (Host API 20 or later).
 
 ## Installation
 
@@ -48,7 +48,7 @@ In SakuraMedia, go to "System Settings → Plugins → Plugin Market", search fo
 
 ## Multilingual / i18n
 
-This plugin declares Host API 19 and supports `zh-CN` / `en`:
+This plugin declares Host API 20 and supports `zh-CN` / `en`:
 
 - Language catalogs live in `i18n/zh-CN.json` and `i18n/en.json`.
 - The plugin name, settings labels, and runtime error messages all come from the catalogs.

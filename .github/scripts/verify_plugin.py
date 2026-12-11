@@ -1,10 +1,10 @@
-"""Load a packaged pure-Python plugin inside the backend image and check registration."""
+"""Load a packaged pure-Python plugin inside the backend host and check registration."""
 
+import os
 import sys
 from pathlib import Path
 
 from pydantic import BaseModel
-
 from src.config.config import Plugins
 from src.plugins.loader import (
     PLUGIN_LOAD_ERRORS,
@@ -15,7 +15,7 @@ from src.plugins.loader import (
 from src.plugins.manifest import load_manifest_from_file
 
 plugin_ids = sys.argv[1:]
-root = Path("/poc/plugins")
+root = Path(os.environ.get("VERIFY_PLUGINS_ROOT", "/poc/plugins"))
 
 for plugin_id in plugin_ids:
     plugin_dir = root / plugin_id

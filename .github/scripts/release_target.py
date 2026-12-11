@@ -14,7 +14,7 @@ TAG_RE = re.compile(
     r"(?P<version>\d+\.\d+\.\d+(?P<beta>-beta\.[1-9]\d*)?)$"
 )
 MIN_HOST_API_VERSION = 18
-MAX_HOST_API_VERSION = 19
+MAX_HOST_API_VERSION = 20
 PAGES_ROOT = "https://tinypinglite.github.io/sakuramedia-plugin-market/releases"
 # 仓库根目录允许存在的非插件文件；其余未知条目视为目录结构错误。
 REPO_FILES = {
