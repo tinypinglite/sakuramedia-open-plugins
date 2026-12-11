@@ -2,7 +2,7 @@
   "plugin_id": "sakuramedia_115_provider",
   "display_name": "115 网盘",
   "version": "0.4.0-beta.1",
-  "host_api_version": 21,
+  "host_api_version": 19,
   "settings_model": "Cloud115ProviderSettings",
   "requires_python": ">=3.10,<3.11",
   "dependencies": [],

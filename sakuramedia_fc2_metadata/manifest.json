@@ -1,0 +1,21 @@
+{
+  "plugin_id": "sakuramedia_fc2_metadata",
+  "display_name": "FC2",
+  "display_name_i18n": {
+    "zh-CN": "FC2",
+    "en": "FC2"
+  },
+  "description": "按商品号从 FC2 官方商品页提供影片元数据。",
+  "description_i18n": {
+    "zh-CN": "按商品号从 FC2 官方商品页提供影片元数据。",
+    "en": "Provides movie metadata from FC2 official product pages by product number."
+  },
+  "version": "0.1.1",
+  "host_api_version": 19,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_fc2_metadata.json"
+}

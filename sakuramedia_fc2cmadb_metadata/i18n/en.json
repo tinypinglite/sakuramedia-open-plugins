@@ -1,0 +1,10 @@
+{
+  "manifest.display_name": "FC2CMADB",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 2 seconds",
+  "errors.invalid_response": "FC2CMADB returned data that could not be recognized",
+  "errors.missing_required_fields": "The FC2CMADB page is missing the release date, duration, or cover",
+  "errors.missing_cover": "The FC2CMADB page is missing the cover (movie number {movie_number})",
+  "errors.verification_required": "FC2CMADB requires browser verification; this lookup was not performed"
+}

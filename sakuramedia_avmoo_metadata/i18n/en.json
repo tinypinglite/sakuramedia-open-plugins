@@ -1,0 +1,16 @@
+{
+  "manifest.display_name": "AVMOO",
+  "manifest.description": "Provides movie metadata from AVMOO by movie number and supports subscribed-actor movie list sync.",
+  "settings.metadata_language.title": "Metadata language",
+  "settings.metadata_language.description": "auto follows the current UI language; pin Chinese, English, or Japanese",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 1 second",
+  "settings.actor_movies_lookback_days.title": "Actor movie incremental lookback (days)",
+  "settings.actor_movies_lookback_days.description": "Incremental sync only emits movies released in the last N days",
+  "errors.invalid_response": "AVMOO returned data that could not be recognized",
+  "errors.missing_movie": "AVMOO does not have this movie number",
+  "errors.missing_required_fields": "AVMOO data is missing the release date or duration",
+  "errors.missing_cover": "AVMOO data is missing the cover (movie number {movie_number})",
+  "errors.request_failed": "AVMOO request failed with HTTP {status}"
+}

@@ -1,0 +1,10 @@
+{
+  "manifest.display_name": "FC2",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 2 seconds",
+  "errors.invalid_response": "The FC2 official product page returned data that could not be recognized",
+  "errors.missing_required_fields": "The FC2 official product page is missing the sale date or duration",
+  "errors.missing_cover": "The FC2 official product page is missing the cover (movie number {movie_number})",
+  "errors.verification_required": "FC2 requires browser verification; this lookup was not performed"
+}

@@ -3,6 +3,7 @@
 import json
 
 from src.plugins import (
+    ALL_METADATA_FIELDS,
     HOST_API_VERSION,
     METADATA_SOURCE_EXTENSION_KEY,
     PluginContext,
@@ -59,7 +60,11 @@ def register(context: PluginContext) -> PluginRegistration:
                 key=METADATA_SOURCE_EXTENSION_KEY,
                 data=PluginMetadataSource(
                     fetch_movie=source.fetch_movie,
+                    fetch_metadata=source.fetch_metadata,
+                    download_image=source.download_image,
                     fetch_actor_movies=actor_source.fetch_actor_movies,
+                    excluded_prefixes=("FC2-",),
+                    provided_fields=ALL_METADATA_FIELDS - frozenset({"summary"}),
                 ),
             ),
         ),

@@ -1,0 +1,21 @@
+{
+  "plugin_id": "sakuramedia_fc2cmadb_metadata",
+  "display_name": "FC2CMADB",
+  "display_name_i18n": {
+    "zh-CN": "FC2CMADB",
+    "en": "FC2CMADB"
+  },
+  "description": "按商品号从 FC2CMADB 镜像提供影片元数据。",
+  "description_i18n": {
+    "zh-CN": "按商品号从 FC2CMADB 镜像提供影片元数据。",
+    "en": "Provides movie metadata from the FC2CMADB mirror by product number."
+  },
+  "version": "0.1.1",
+  "host_api_version": 19,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_fc2cmadb_metadata.json"
+}

@@ -1,0 +1,10 @@
+{
+  "manifest.display_name": "FC2",
+  "settings.timeout_seconds.title": "请求超时（秒）",
+  "settings.min_request_interval_seconds.title": "APS 请求间隔（秒）",
+  "settings.min_request_interval_seconds.description": "仅在 APS 进程内生效，默认 2 秒",
+  "errors.invalid_response": "FC2 官方商品页返回了无法识别的数据",
+  "errors.missing_required_fields": "FC2 官方商品页缺少发行日期或时长",
+  "errors.missing_cover": "FC2 官方商品页缺少封面 movie_number={movie_number}",
+  "errors.verification_required": "FC2 要求浏览器验证，本次查询未执行"
+}

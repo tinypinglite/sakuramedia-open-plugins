@@ -14,7 +14,12 @@ from uuid import uuid4
 
 import httpx
 from loguru import logger
-from src.plugins import PluginMetadataActor, PluginMovieMetadata
+from src.plugins import (
+    PluginImageRef,
+    PluginMetadataActor,
+    PluginMovieMetadata,
+    PluginMovieMetadataDraft,
+)
 
 from .rate_limit import RateLimiter
 
@@ -573,7 +578,9 @@ class JavBusMetadataSource:
         response.raise_for_status()
         return response
 
-    def fetch_movie(self, movie_number: str) -> PluginMovieMetadata | None:
+    def fetch_metadata(
+        self, movie_number: str
+    ) -> PluginMovieMetadataDraft | None:
         requested = (movie_number or "").strip()
         if not requested:
             return None
@@ -589,37 +596,94 @@ class JavBusMetadataSource:
         if parsed is None or _compact(parsed.movie_number) != _compact(requested):
             return None
 
+        details_url = str(response.url)
+        return PluginMovieMetadataDraft(
+            movie_number=parsed.movie_number,
+            title=parsed.title,
+            release_date=parsed.release_date,
+            duration_minutes=parsed.duration_minutes,
+            cover_image=PluginImageRef(
+                url=urljoin(BASE_URL, parsed.cover_href),
+                referer=details_url,
+            ),
+            summary="",
+            maker_name=parsed.maker_name,
+            director_name=parsed.director_name,
+            series_name=parsed.series_name,
+            actors=[PluginMetadataActor(name=name) for name in parsed.actors],
+            tags=list(parsed.tags),
+            plot_images=[
+                PluginImageRef(
+                    url=urljoin(BASE_URL, href),
+                    referer=details_url,
+                    hint=f"plot:{parsed.movie_number}",
+                )
+                for href in parsed.plot_hrefs
+            ],
+            source_url=details_url,
+        )
+
+    def download_image(
+        self, image_ref: PluginImageRef, target_path: Path
+    ) -> Path:
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        referer = image_ref.referer or BASE_URL
+        if image_ref.hint and image_ref.hint.startswith("plot:"):
+            movie_number = image_ref.hint.removeprefix("plot:")
+            return self._download_plot_image(
+                movie_number, image_ref.url, target, referer
+            )
+        return self._download_image(image_ref.url, target, referer)
+
+    def fetch_movie(self, movie_number: str) -> PluginMovieMetadata | None:
+        draft = self.fetch_metadata(movie_number)
+        if draft is None:
+            return None
+        if (
+            not draft.title
+            or draft.release_date is None
+            or draft.duration_minutes is None
+            or draft.cover_image is None
+        ):
+            raise JavBusPageError(
+                self.i18n.t(
+                    "errors.missing_release_date_or_duration",
+                    default=(
+                        "JavBus 页面缺少发行日期或时长 movie_number={movie_number}"
+                    ),
+                    movie_number=draft.movie_number,
+                )
+            )
+
         request_dir = self.data_dir / "metadata-tmp" / uuid4().hex
         try:
             request_dir.mkdir(parents=True)
-            details_url = str(response.url)
-            cover_path = self._download_image(
-                parsed.cover_href,
-                request_dir / f"cover{_suffix(parsed.cover_href)}",
-                details_url,
+            cover_path = self.download_image(
+                draft.cover_image,
+                request_dir / f"cover{_suffix(draft.cover_image.url)}",
             )
             plot_paths: list[Path] = []
-            for index, href in enumerate(parsed.plot_hrefs, start=1):
-                target = request_dir / f"plot-{index:02d}{_suffix(href)}"
-                downloaded = self._download_plot_image(
-                    parsed.movie_number, href, target, details_url
-                )
-                if downloaded is not None:
-                    plot_paths.append(downloaded)
+            for index, plot_ref in enumerate(draft.plot_images, start=1):
+                target = request_dir / f"plot-{index:02d}{_suffix(plot_ref.url)}"
+                try:
+                    plot_paths.append(self.download_image(plot_ref, target))
+                except (httpx.HTTPError, OSError):
+                    continue
             return PluginMovieMetadata(
-                movie_number=parsed.movie_number,
-                title=parsed.title,
-                release_date=parsed.release_date,
-                duration_minutes=parsed.duration_minutes,
+                movie_number=draft.movie_number,
+                title=draft.title,
+                release_date=draft.release_date,
+                duration_minutes=draft.duration_minutes,
                 cover_image_path=str(cover_path),
-                summary="",
-                maker_name=parsed.maker_name,
-                director_name=parsed.director_name,
-                series_name=parsed.series_name,
-                actors=[PluginMetadataActor(name=name) for name in parsed.actors],
-                tags=list(parsed.tags),
+                summary=draft.summary,
+                maker_name=draft.maker_name,
+                director_name=draft.director_name,
+                series_name=draft.series_name,
+                actors=list(draft.actors),
+                tags=list(draft.tags),
                 plot_image_paths=[str(path) for path in plot_paths],
-                source_url=details_url,
+                source_url=draft.source_url,
             )
         except Exception:
             shutil.rmtree(request_dir, ignore_errors=True)
@@ -631,27 +695,31 @@ class JavBusMetadataSource:
         url: str,
         target: Path,
         referer: str,
-    ) -> Path | None:
+    ) -> Path:
         try:
             return self._download_image(url, target, referer)
         except httpx.HTTPError as exc:
-            failure: Exception = exc
-            failed_url = url
             fallback_url = _rewrite_prestige_plot_url(url)
             if fallback_url is not None:
                 try:
                     return self._download_image(fallback_url, target, referer)
                 except (httpx.HTTPError, OSError) as fallback_exc:
-                    failure = fallback_exc
-                    failed_url = fallback_url
+                    target.unlink(missing_ok=True)
+                    logger.warning(
+                        "JavBus 剧照下载失败 movie_number={} url={} detail={}",
+                        movie_number,
+                        fallback_url,
+                        fallback_exc,
+                    )
+                    raise fallback_exc from exc
             target.unlink(missing_ok=True)
             logger.warning(
                 "JavBus 剧照下载失败 movie_number={} url={} detail={}",
                 movie_number,
-                failed_url,
-                failure,
+                url,
+                exc,
             )
-            return None
+            raise
         except OSError as exc:
             target.unlink(missing_ok=True)
             logger.warning(
@@ -660,7 +728,7 @@ class JavBusMetadataSource:
                 url,
                 exc,
             )
-            return None
+            raise
 
     def _download_image(self, url: str, target: Path, referer: str) -> Path:
         response = self.client.get(

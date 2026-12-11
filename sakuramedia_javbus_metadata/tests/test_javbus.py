@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from src.plugins import PluginImageRef, PluginMovieMetadataDraft
 from src.plugins.i18n import PluginI18n
 
 from sakuramedia_javbus_metadata.javbus import (
@@ -534,3 +535,133 @@ def test_fetch_movie_skips_plot_when_prestige_fallback_also_fails(
     assert metadata.plot_image_paths == []
     cover_dir = Path(metadata.cover_image_path).parent
     assert [p.name for p in cover_dir.iterdir()] == ["cover.jpg"]
+
+
+def test_fetch_metadata_returns_draft_without_downloading_images(
+    tmp_path: Path,
+) -> None:
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/SSIS-001":
+            return httpx.Response(200, text=FIXTURE)
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    draft = source.fetch_metadata("ssis-001")
+
+    assert isinstance(draft, PluginMovieMetadataDraft)
+    assert draft.movie_number == "SSIS-001"
+    assert draft.title == EXPECTED_TITLE
+    assert draft.release_date == date(2021, 2, 18)
+    assert draft.duration_minutes == 150
+    assert draft.summary == ""
+    assert draft.maker_name == "エスワン ナンバーワンスタイル"
+    assert draft.director_name == "苺原"
+    assert draft.series_name is None
+    assert [actor.name for actor in draft.actors] == ["葵つかさ", "乙白さやか"]
+    assert draft.cover_image == PluginImageRef(
+        url=f"https://www.javbus.com{COVER_PATH}",
+        referer="https://www.javbus.com/SSIS-001",
+    )
+    assert len(draft.plot_images) == 10
+    assert all(
+        ref.referer == "https://www.javbus.com/SSIS-001"
+        and ref.hint == "plot:SSIS-001"
+        for ref in draft.plot_images
+    )
+    assert draft.source_url == "https://www.javbus.com/SSIS-001"
+    assert requested_paths == ["/SSIS-001"]
+    assert not (tmp_path / "data").exists()
+
+
+def test_fetch_metadata_returns_none_and_raises_on_verification(
+    tmp_path: Path,
+) -> None:
+    not_found_source = _build_source(tmp_path, lambda _req: httpx.Response(404))
+    assert not_found_source.fetch_metadata("ABCD-999") is None
+
+    verify_source = _build_source(
+        tmp_path,
+        lambda _req: httpx.Response(
+            302, headers={"location": "/doc/driver-verify"}
+        ),
+    )
+    with pytest.raises(JavBusPageError):
+        verify_source.fetch_metadata("SSIS-001")
+
+
+def test_download_image_writes_cover_and_forwards_referer(
+    tmp_path: Path,
+) -> None:
+    captured_referers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_referers.append(request.headers.get("referer"))
+        if request.url.path == COVER_PATH:
+            return httpx.Response(200, content=b"cover-bytes")
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    target = tmp_path / "nested" / "cover.jpg"
+    ref = PluginImageRef(
+        url=f"https://www.javbus.com{COVER_PATH}",
+        referer="https://www.javbus.com/SSIS-001",
+    )
+
+    written = source.download_image(ref, target)
+
+    assert written == target
+    assert target.read_bytes() == b"cover-bytes"
+    assert captured_referers == ["https://www.javbus.com/SSIS-001"]
+
+
+def test_download_image_falls_back_prestige_plot_url_via_hint(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if request.url.host == "image.mgstage.com":
+            return httpx.Response(200, content=b"mgs-plot-bytes")
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    target = tmp_path / "nested" / "plot-01.jpg"
+    ref = PluginImageRef(
+        url="https://www.prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_0_abw-073.jpg",
+        referer="https://www.javbus.com/ABW-073",
+        hint="plot:ABW-073",
+    )
+
+    written = source.download_image(ref, target)
+
+    assert written == target
+    assert target.read_bytes() == b"mgs-plot-bytes"
+    assert requested_urls == [
+        "https://www.prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_0_abw-073.jpg",
+        "https://image.mgstage.com/images/prestige/abw/073/cap_e_0_abw-073.jpg",
+    ]
+
+
+def test_download_image_raises_when_prestige_plot_fallback_also_fails(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "image.mgstage.com":
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    target = tmp_path / "nested" / "plot-01.jpg"
+    ref = PluginImageRef(
+        url="https://www.prestige-av.com/images/corner/goods/prestige/hrv/040/cap_e_0_hrv-040.jpg",
+        referer="https://www.javbus.com/ABW-073",
+        hint="plot:ABW-073",
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        source.download_image(ref, target)
+    assert not target.exists()

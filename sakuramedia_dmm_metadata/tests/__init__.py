@@ -1,0 +1,1 @@
+"""DMM metadata plugin tests."""

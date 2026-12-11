@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.plugins import HOST_API_VERSION, PluginContext
+from src.plugins import ALL_METADATA_FIELDS, HOST_API_VERSION, PluginContext
 from src.plugins.extensions.metadata import (
     METADATA_SOURCE_EXTENSION_KEY,
-    METADATA_SOURCE_HOST_API_VERSION,
+    METADATA_SOURCE_V2_HOST_API_VERSION,
     validate_metadata_extension,
 )
 from src.plugins.loader import load_plugin_settings_model
@@ -31,11 +31,7 @@ def test_registration_declares_metadata_source(tmp_path: Path) -> None:
     assert manifest["plugin_id"] == PLUGIN_ID
     assert manifest["display_name"] == DISPLAY_NAME
     assert manifest["settings_model"] == "Settings"
-    assert (
-        METADATA_SOURCE_HOST_API_VERSION
-        <= manifest["host_api_version"]
-        <= HOST_API_VERSION
-    )
+    assert manifest["host_api_version"] == METADATA_SOURCE_V2_HOST_API_VERSION
     assert registration.plugin_id == PLUGIN_ID
     assert registration.host_api_version in {
         manifest["host_api_version"],
@@ -49,4 +45,10 @@ def test_registration_declares_metadata_source(tmp_path: Path) -> None:
         plugin_id=PLUGIN_ID, extension=registration.extensions[0]
     )
     assert callable(source.fetch_movie)
+    assert callable(source.fetch_metadata)
+    assert callable(source.download_image)
     assert callable(source.fetch_actor_movies)
+    assert source.supported_number_kinds is None
+    assert source.supported_prefixes == ()
+    assert source.excluded_prefixes == ("FC2-",)
+    assert source.provided_fields == ALL_METADATA_FIELDS - frozenset({"summary"})

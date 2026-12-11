@@ -15,6 +15,11 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 | SakuraMedia 影片文案抓取与翻译 | `sakuramedia_movie_scrape_translate` | 从 DMM 抓取影片日文标题和简介，可选调用 OpenAI 兼容模型翻译成中文后写回影片。[说明](sakuramedia_movie_scrape_translate/README.md) |
 | SakuraMedia SubtitleCat 中文字幕 | `sakuramedia_subtitlecat` | 通过 SubtitleCat 为已有影片抓取中文字幕，支持手动单部抓取与每日定时处理已订阅影片。[说明](sakuramedia_subtitlecat/README.md) |
 | JavBus | `sakuramedia_javbus_metadata` | 按番号从 JavBus 提供影片元数据，并支持订阅演员影片列表全量/增量同步。[说明](sakuramedia_javbus_metadata/README.md) |
+| DMM / FANZA | `sakuramedia_dmm_metadata` | 按番号从 DMM / FANZA 的 GraphQL 目录提供影片元数据（含日文简介、封面与样张）。[说明](sakuramedia_dmm_metadata/README.md) |
+| AVMOO | `sakuramedia_avmoo_metadata` | 按番号从 AVMOO 提供多语言影片元数据，并支持订阅演员影片列表同步。[说明](sakuramedia_avmoo_metadata/README.md) |
+| JavLibrary | `sakuramedia_javlibrary_metadata` | 按番号从 JavLibrary 镜像站提供影片元数据、互动数与评论。[说明](sakuramedia_javlibrary_metadata/README.md) |
+| FC2 | `sakuramedia_fc2_metadata` | 按商品号从 FC2 官方商品页提供影片元数据（含日文简介、封面与剧情样张）。[说明](sakuramedia_fc2_metadata/README.md) |
+| FC2CMADB | `sakuramedia_fc2cmadb_metadata` | 按商品号从 FC2CMADB 镜像提供影片元数据（含演员信息与封面）。[说明](sakuramedia_fc2cmadb_metadata/README.md) |
 
 ## 安装
 

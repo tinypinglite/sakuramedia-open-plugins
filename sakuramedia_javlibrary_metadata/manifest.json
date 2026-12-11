@@ -1,0 +1,23 @@
+{
+  "plugin_id": "sakuramedia_javlibrary_metadata",
+  "display_name": "JavLibrary",
+  "display_name_i18n": {
+    "zh-CN": "JavLibrary",
+    "en": "JavLibrary"
+  },
+  "description": "按番号从 JavLibrary 提供影片元数据、互动数与评论。",
+  "description_i18n": {
+    "zh-CN": "按番号从 JavLibrary 提供影片元数据、互动数与评论。",
+    "en": "Provides movie metadata, interaction stats and reviews from JavLibrary by movie number."
+  },
+  "version": "0.1.1",
+  "host_api_version": 19,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [
+    "beautifulsoup4>=4.12,<5"
+  ],
+  "author": "tinypinglite",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_javlibrary_metadata.json"
+}
