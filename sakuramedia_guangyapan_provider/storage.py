@@ -31,7 +31,6 @@ from src.plugins.provider_protocol import (
     ConnectionHandle,
     ContentHashKind,
     ExternalScanEntry,
-    ExternalScanEntryKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
@@ -168,22 +167,6 @@ def _extract_detail_hashes(detail: JsonObject) -> tuple[str | None, str | None]:
     md5 = _valid_source_hash(detail.get("md5"), 32)
     gcid = _valid_source_hash(detail.get("gcid"), 40)
     return (md5.lower() if md5 else None, gcid.upper() if gcid else None)
-
-
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
-
-
-def _classify_scan_kind(item: JsonObject) -> ExternalScanEntryKind:
-    if _is_video(item):
-        return "video"
-    suffix = PurePosixPath(str(item.get("fileName") or "")).suffix.lower()
-    if suffix in _SUBTITLE_SUFFIXES:
-        return "subtitle"
-    if suffix == ".nfo":
-        return "nfo"
-    if suffix in _IMAGE_SUFFIXES:
-        return "image"
-    return "other"
 
 
 def _is_importable(item: JsonObject) -> bool:
@@ -333,7 +316,7 @@ class GuangyapanConnectionOperations:
         if not isinstance(token, str) or not token:
             raise _error("build_connection_ops", "invalid_config", "光鸭存储连接缺少 refresh_token")
         self.connection = connection
-        self._client = GuangyapanClient(token)
+        self._refresh_token = token
 
     def browse(
         self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
@@ -348,9 +331,10 @@ class GuangyapanConnectionOperations:
         except (TypeError, ValueError) as exc:
             raise _error("browse", "invalid_config", "浏览游标无效") from exc
         try:
-            items, total = self._client.list_files(
-                parent_id=parent_id, page=page, page_size=limit
-            )
+            with GuangyapanClient(self._refresh_token) as client:
+                items, total = client.list_files(
+                    parent_id=parent_id, page=page, page_size=limit
+                )
         except GuangyapanError as exc:
             raise _cloud_error("browse", exc) from exc
         entries = tuple(
@@ -363,7 +347,8 @@ class GuangyapanConnectionOperations:
 
     def get_space_usage(self) -> StorageSpaceUsage | None:
         try:
-            assets = self._client.assets()
+            with GuangyapanClient(self._refresh_token) as client:
+                assets = client.assets()
         except GuangyapanError as exc:
             raise _cloud_error("get_space_usage", exc) from exc
         total = assets.get("totalSpaceSize")
@@ -385,8 +370,9 @@ class GuangyapanConnectionOperations:
 
     def test_connection(self) -> ProviderDiagnosticReport:
         try:
-            account = self._client.user_me()
-            uid = str(account.get("sub") or "")
+            with GuangyapanClient(self._refresh_token) as client:
+                account = client.user_me()
+                uid = str(account.get("sub") or "")
         except GuangyapanError as exc:
             return ProviderDiagnosticReport(
                 status="failed",
@@ -450,6 +436,17 @@ class GuangyapanStorageProvider:
         self._import_directory_caches: OrderedDict[
             str, dict[tuple[str, str], str]
         ] = OrderedDict()
+
+    def close(self) -> None:
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 外部只读扫描原语
 
@@ -518,11 +515,8 @@ class GuangyapanStorageProvider:
                 progress_callback=lambda current, _total: reporter.tick(current, 0),
             )
             results: list[ExternalScanEntry] = []
-            for item, relative in tree.subtree(dir_id):
-                if item.get("resType") == 2:
-                    continue
-                kind = _classify_scan_kind(item)
-                if kind == "other":
+            for item, relative in tree.subtree(dir_id, strict=False):
+                if item.get("resType") == 2 or not _is_video(item):
                     continue
                 md5, gcid = _extract_detail_hashes(item)
                 results.append(
@@ -530,7 +524,7 @@ class GuangyapanStorageProvider:
                         source_ref=_entry_ref(item),
                         relative_path=relative,
                         name=str(item.get("fileName") or ""),
-                        kind=kind,
+                        kind="video",
                         size_bytes=max(0, int(item.get("fileSize") or 0)),
                         modified_at=_modified_at(item),
                         external_file_id=str(item.get("fileId") or "") or None,
@@ -555,7 +549,14 @@ class GuangyapanStorageProvider:
         resolution: str | None = None
         video_info: JsonObject | None = None
         if probe_metadata and entry.size_bytes > 0:
-            probed = self._probe_or_empty(file_id, size_bytes=entry.size_bytes)
+            try:
+                probed = self._probe_or_empty(
+                    file_id,
+                    size_bytes=entry.size_bytes,
+                    propagate_fatal=True,
+                )
+            except (GuangyapanAuthError, GuangyapanRateLimitError) as exc:
+                raise _cloud_error(op, exc) from exc
             raw_duration = probed.get("duration_seconds")
             if isinstance(raw_duration, (int, float)) and raw_duration > 0:
                 duration = int(raw_duration)
@@ -577,27 +578,8 @@ class GuangyapanStorageProvider:
         )
 
     def read_sidecar_bytes(self, *, source_ref: JsonObject, max_bytes: int) -> bytes:
-        op = "read_sidecar_bytes"
-        file_id = _entry_file_id(source_ref, operation=op)
-        raw_size = source_ref.get("size_bytes")
-        size = int(raw_size) if isinstance(raw_size, int) and raw_size > 0 else None
-        if size is None:
-            try:
-                detail = self._client.file_detail(file_id)
-                size = int((detail or {}).get("fileSize") or 0)
-            except GuangyapanError as exc:
-                raise _cloud_error(op, exc) from exc
-        if size <= 0 or size > max_bytes:
-            raise _error(op, "unsupported", "光鸭侧车文件超过大小上限或为空")
-        try:
-            with self._reader(file_id, file_size=size, max_fetched_bytes=max_bytes + 4096) as reader:
-                content = reader.read(max_bytes + 1)
-        except GuangyapanError as exc:
-            self._log_failure(op, exc, file_id)
-            raise _cloud_error(op, exc) from exc
-        if len(content) > max_bytes:
-            raise _error(op, "unsupported", "光鸭侧车文件超过大小上限")
-        return content
+        del source_ref, max_bytes
+        raise _error("read_sidecar_bytes", "unsupported", "光鸭外部扫描不支持读取侧车文件")
 
     # ---------------------------------------------------------------- 浏览
 
@@ -1876,7 +1858,9 @@ class GuangyapanStorageProvider:
             **kwargs,
         )
 
-    def _probe_or_empty(self, file_id: str, *, size_bytes: int) -> dict[str, Any]:
+    def _probe_or_empty(
+        self, file_id: str, *, size_bytes: int, propagate_fatal: bool = False
+    ) -> dict[str, Any]:
         if size_bytes <= 0:
             return {}
         try:
@@ -1887,6 +1871,15 @@ class GuangyapanStorageProvider:
                     max_fetched_bytes=_PROBE_MAX_FETCHED_BYTES,
                 )
             )
+        except (GuangyapanAuthError, GuangyapanRateLimitError):
+            if propagate_fatal:
+                raise
+            logger.info(
+                "光鸭媒体探测跳过 library_id={} file_id={} reason=auth_or_rate_limit",
+                self.library.library_id,
+                file_id,
+            )
+            return {}
         except Exception as exc:  # noqa: BLE001 - 探测失败不阻断导入，交给媒体信息回填任务
             logger.info(
                 "光鸭媒体探测跳过 library_id={} file_id={} reason={}",

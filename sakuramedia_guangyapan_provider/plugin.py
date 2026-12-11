@@ -156,6 +156,7 @@ class GuangyapanMediaProviderBundle:
     library_config_fields = LIBRARY_CONFIG_FIELDS
     library_login = LIBRARY_LOGIN
     supports_external_scan = True
+    supports_external_scan_sidecars = False
     external_scan_config_fields = ()
     playback_deliveries = ("redirect", "proxy")
     merged_playback_format = "mp4"

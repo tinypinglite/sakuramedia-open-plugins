@@ -170,18 +170,30 @@ def probe_video(*, reader_factory: Callable[[], Any]) -> dict[str, Any]:
             width = int(stream.codec_context.width or 0)
             height = int(stream.codec_context.height or 0)
             info: dict[str, Any] = {}
+            container_info: dict[str, Any] = {}
+            video_stream_info: dict[str, Any] = {}
             if width and height:
                 info["resolution"] = {"width": width, "height": height}
+                video_stream_info["width"] = width
+                video_stream_info["height"] = height
             if duration:
                 info["duration"] = duration
+                container_info["duration_seconds"] = duration
             if stream.codec_context.name:
                 info["videoCodec"] = stream.codec_context.name
+                video_stream_info["codec"] = stream.codec_context.name
             bit_rate = getattr(stream, "bit_rate", None) or getattr(container, "bit_rate", None)
             if bit_rate:
                 info["bitRate"] = int(bit_rate)
+                video_stream_info["bitrate"] = int(bit_rate)
             frame_rate = getattr(stream, "average_rate", None)
             if frame_rate:
                 info["frameRate"] = int(round(float(frame_rate)))
+                video_stream_info["frame_rate"] = round(float(frame_rate), 3)
+            if container_info:
+                info["container"] = container_info
+            if video_stream_info:
+                info["video"] = video_stream_info
             return {
                 "duration_seconds": duration,
                 "resolution": f"{width}x{height}" if width and height else None,

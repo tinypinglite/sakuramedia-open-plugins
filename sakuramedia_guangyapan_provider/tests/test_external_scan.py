@@ -16,7 +16,7 @@ from src.plugins.provider_protocol import (
 )
 
 
-def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypatch):
+def test_guangyapan_external_scan_video_only_and_readonly_delete(tmp_path, monkeypatch):
     delete_calls: list[list[str]] = []
 
     class _FakeClient:
@@ -113,6 +113,7 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
     )
 
     bundle = GuangyapanMediaProviderBundle(data_dir=tmp_path)
+    assert bundle.supports_external_scan_sidecars is False
     conn = ConnectionHandle(
         connection_id=1,
         provider_key="guangyapan",
@@ -152,13 +153,8 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
 
     entries = storage.scan_external_root(root_ref=roots[0].root_ref)
     by_rel = {e.relative_path: e for e in entries}
-    assert set(by_rel) == {
-        "ABP-100/ABP-100.mp4",
-        "ABP-100/movie.nfo",
-        "ABP-100/poster.jpg",
-        "ABP-100/ABP-100.ass",
-    }
-    assert by_rel["ABP-100/ABP-100.ass"].kind == "subtitle"
+    assert set(by_rel) == {"ABP-100/ABP-100.mp4"}
+    assert by_rel["ABP-100/ABP-100.mp4"].kind == "video"
     assert by_rel["ABP-100/ABP-100.mp4"].content_md5 == "a" * 32
     assert by_rel["ABP-100/ABP-100.mp4"].content_gcid == "B" * 40
 
@@ -170,6 +166,12 @@ def test_guangyapan_external_scan_sidecar_and_readonly_delete(tmp_path, monkeypa
     assert indexed.duration_seconds == 1800
     assert indexed.resolution == "1920x1080"
     assert indexed.video_info is not None
+
+    with pytest.raises(ProviderOperationError) as sidecar_err:
+        storage.read_sidecar_bytes(
+            source_ref=by_rel["ABP-100/ABP-100.mp4"].source_ref, max_bytes=1024
+        )
+    assert sidecar_err.value.code == "unsupported"
 
     # delete_media 严禁将外部文件移入回收站！
     media_handle = MediaHandle(

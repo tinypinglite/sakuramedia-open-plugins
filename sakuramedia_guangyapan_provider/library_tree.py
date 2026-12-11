@@ -83,13 +83,21 @@ class LibraryTree:
         self._relative_paths[key] = result
         return result
 
-    def subtree(self, root_id: str) -> Iterator[tuple[dict[str, Any], str]]:
+    def subtree(
+        self, root_id: str, *, strict: bool = True
+    ) -> Iterator[tuple[dict[str, Any], str]]:
         """Yield all descendants of root_id together with their relative paths."""
         for item in self.items:
             file_id = _entry_id(item)
             if file_id == root_id:
                 continue
-            relative = self.relative_path(file_id, root_id)
+            try:
+                relative = self.relative_path(file_id, root_id)
+            except GuangyapanRequestError:
+                if strict:
+                    raise
+                # 外部扫描模式跳过账号其他无关目录的异常父链，避免中断当前目标扫描根。
+                continue
             if relative is not None:
                 yield item, relative
 
