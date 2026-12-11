@@ -665,3 +665,124 @@ def test_download_image_raises_when_prestige_plot_fallback_also_fails(
     with pytest.raises(httpx.HTTPStatusError):
         source.download_image(ref, target)
     assert not target.exists()
+
+
+def test_download_image_falls_back_dmm_padded_plot_and_reuses_unpadded_dir(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if request.url.path in {
+            "/digital/video/118abp00581/118abp00581jp-1.jpg",
+            "/digital/video/118abp00581/118abp00581jp-2.jpg",
+            "/digital/video/118bgn00039/118bgn00039jp-1.jpg",
+        }:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        if request.url.host == "pics.dmm.com":
+            return httpx.Response(200, content=b"placeholder")
+        if request.url.path in {
+            "/digital/video/118abp581/118abp581jp-1.jpg",
+            "/digital/video/118abp581/118abp581jp-2.jpg",
+            "/digital/video/118bgn039/118bgn039jp-1.jpg",
+        }:
+            return httpx.Response(200, content=b"real-dmm-plot")
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    plot1 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+            referer="https://www.javbus.com/ABP-581",
+            hint="plot:ABP-581",
+        ),
+        tmp_path / "plot-01.jpg",
+    )
+    plot2 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-2.jpg",
+            referer="https://www.javbus.com/ABP-581",
+            hint="plot:ABP-581",
+        ),
+        tmp_path / "plot-02.jpg",
+    )
+    bgn_plot = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118bgn00039/118bgn00039jp-1.jpg",
+            referer="https://www.javbus.com/BGN-039",
+            hint="plot:BGN-039",
+        ),
+        tmp_path / "bgn-01.jpg",
+    )
+
+    assert plot1.read_bytes() == b"real-dmm-plot"
+    assert plot2.read_bytes() == b"real-dmm-plot"
+    assert bgn_plot.read_bytes() == b"real-dmm-plot"
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abp581/118abp581jp-1.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abp581/118abp581jp-2.jpg",
+        "https://pics.dmm.co.jp/digital/video/118bgn00039/118bgn00039jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://pics.dmm.co.jp/digital/video/118bgn039/118bgn039jp-1.jpg",
+    ]
+
+
+def test_download_image_raises_when_dmm_plot_and_fallback_are_placeholders(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pics.dmm.co.jp":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        return httpx.Response(200, content=b"placeholder")
+
+    source = _build_source(tmp_path, handler)
+    target = tmp_path / "nested" / "plot-01.jpg"
+    ref = PluginImageRef(
+        url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+        referer="https://www.javbus.com/ABP-581",
+        hint="plot:ABP-581",
+    )
+
+    with pytest.raises(JavBusPageError, match="placeholder"):
+        source.download_image(ref, target)
+    assert not target.exists()
+
+
+def test_download_image_keeps_original_dmm_plot_when_reachable(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, content=b"origin-dmm-plot")
+
+    source = _build_source(tmp_path, handler)
+    target = tmp_path / "plot-01.jpg"
+    written = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/ssis00001/ssis00001jp-1.jpg",
+            referer="https://www.javbus.com/SSIS-001",
+            hint="plot:SSIS-001",
+        ),
+        target,
+    )
+
+    assert written.read_bytes() == b"origin-dmm-plot"
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/digital/video/ssis00001/ssis00001jp-1.jpg"
+    ]

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import date
 from html.parser import HTMLParser
@@ -57,6 +59,15 @@ _ACTOR_HEADERS = {
     "Cookie": "dv=1; existmag=all",
 }
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_PLACEHOLDER_URL_MARKER = "now_printing"
+_PLACEHOLDER_IMAGE_MD5S = frozenset({"f591f3826a1085af5cdeeca250b2c97a"})
+# DMM 部分旧片剧照挂在 3 位 CID 路径（如 118abp581 / 118abp001），5 位补零路径会 302 到占位图。
+_DMM_PADDED_PLOT_PATH = re.compile(
+    r"^(?P<base>/digital/video/)(?P<prefix>[a-z0-9_]*?[a-z]+)00(?P<number>\d{3})"
+    r"/(?P=prefix)00(?P=number)(?P<tail>jp-\d+\.(?:jpe?g|png|webp|gif))$",
+    re.IGNORECASE,
+)
+_MAX_UNPADDED_PLOT_DIRS = 256
 _PRESTIGE_HOSTS = frozenset({"www.prestige-av.com", "prestige-av.com"})
 _PRESTIGE_PLOT_PREFIX = "/images/corner/goods/"
 _MGSTAGE_IMAGE_HOST = "image.mgstage.com"
@@ -163,6 +174,35 @@ def _rewrite_prestige_plot_url(url: str) -> str | None:
     rewritten_path = _MGSTAGE_PLOT_PREFIX + parts.path[len(_PRESTIGE_PLOT_PREFIX) :]
     return urlunsplit(
         ("https", _MGSTAGE_IMAGE_HOST, rewritten_path, parts.query, parts.fragment)
+    )
+
+
+def _rewrite_dmm_padded_plot_url(url: str) -> tuple[str, str] | None:
+    """将 DMM 5 位补零剧照 URL 改写为去两位前导零的 3 位路径，并返回同片目录键。"""
+    parts = urlsplit(url)
+    normalized_path = re.sub(r"/{2,}", "/", parts.path)
+    matched = _DMM_PADDED_PLOT_PATH.match(normalized_path)
+    if matched is None:
+        return None
+    base = matched.group("base")
+    prefix = matched.group("prefix")
+    number = matched.group("number")
+    tail = matched.group("tail")
+    dir_key = f"{(parts.hostname or '').lower()}{base}{prefix}00{number}".lower()
+    short_cid = f"{prefix}{number}"
+    rewritten_path = f"{base}{short_cid}/{short_cid}{tail}"
+    rewritten_url = urlunsplit(
+        (parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment)
+    )
+    return dir_key, rewritten_url
+
+
+def _is_placeholder_image(response: httpx.Response) -> bool:
+    if _PLACEHOLDER_URL_MARKER in response.url.path.lower():
+        return True
+    return (
+        bool(response.content)
+        and hashlib.md5(response.content).hexdigest() in _PLACEHOLDER_IMAGE_MD5S
     )
 
 
@@ -465,6 +505,20 @@ class JavBusMetadataSource:
         self.language = language
         self.rate_limiter = rate_limiter
         self.client = httpx.Client(timeout=timeout_seconds, follow_redirects=True)
+        self._unpadded_plot_dirs_lock = threading.Lock()
+        self._unpadded_plot_dirs: dict[str, None] = {}
+
+    def _prefer_unpadded_plot(self, dir_key: str) -> bool:
+        with self._unpadded_plot_dirs_lock:
+            return dir_key in self._unpadded_plot_dirs
+
+    def _remember_unpadded_plot(self, dir_key: str) -> None:
+        with self._unpadded_plot_dirs_lock:
+            if dir_key in self._unpadded_plot_dirs:
+                return
+            if len(self._unpadded_plot_dirs) >= _MAX_UNPADDED_PLOT_DIRS:
+                self._unpadded_plot_dirs.pop(next(iter(self._unpadded_plot_dirs)))
+            self._unpadded_plot_dirs[dir_key] = None
 
     def _resolved_language(self) -> str:
         if self.language in METADATA_LANGUAGES:
@@ -668,7 +722,7 @@ class JavBusMetadataSource:
                 target = request_dir / f"plot-{index:02d}{_suffix(plot_ref.url)}"
                 try:
                     plot_paths.append(self.download_image(plot_ref, target))
-                except (httpx.HTTPError, OSError):
+                except (httpx.HTTPError, OSError, JavBusPageError):
                     continue
             return PluginMovieMetadata(
                 movie_number=draft.movie_number,
@@ -696,8 +750,23 @@ class JavBusMetadataSource:
         target: Path,
         referer: str,
     ) -> Path:
+        rewritten = _rewrite_dmm_padded_plot_url(url)
+        if rewritten is not None:
+            dir_key, unpadded_url = rewritten
+            return self._download_dmm_plot_image(
+                movie_number=movie_number,
+                original_url=url,
+                unpadded_url=unpadded_url,
+                dir_key=dir_key,
+                target=target,
+                referer=referer,
+            )
         try:
-            return self._download_image(url, target, referer)
+            response = self._fetch_image(url, referer)
+            if _is_placeholder_image(response):
+                raise JavBusPageError("placeholder image")
+            target.write_bytes(response.content)
+            return target
         except httpx.HTTPError as exc:
             fallback_url = _rewrite_prestige_plot_url(url)
             if fallback_url is not None:
@@ -720,6 +789,15 @@ class JavBusMetadataSource:
                 exc,
             )
             raise
+        except JavBusPageError as exc:
+            target.unlink(missing_ok=True)
+            logger.warning(
+                "JavBus 剧照下载失败 movie_number={} url={} detail={}",
+                movie_number,
+                url,
+                exc,
+            )
+            raise
         except OSError as exc:
             target.unlink(missing_ok=True)
             logger.warning(
@@ -730,12 +808,70 @@ class JavBusMetadataSource:
             )
             raise
 
-    def _download_image(self, url: str, target: Path, referer: str) -> Path:
+    def _download_dmm_plot_image(
+        self,
+        *,
+        movie_number: str,
+        original_url: str,
+        unpadded_url: str,
+        dir_key: str,
+        target: Path,
+        referer: str,
+    ) -> Path:
+        candidates = (
+            ((unpadded_url, True), (original_url, False))
+            if self._prefer_unpadded_plot(dir_key)
+            else ((original_url, False), (unpadded_url, True))
+        )
+        failed_url = original_url
+        try:
+            for index, (candidate_url, is_unpadded) in enumerate(candidates):
+                failed_url = candidate_url
+                has_next = index + 1 < len(candidates)
+                try:
+                    response = self._fetch_image(candidate_url, referer)
+                except httpx.HTTPStatusError as exc:
+                    if has_next and exc.response.status_code == 404:
+                        continue
+                    raise
+                if _is_placeholder_image(response):
+                    if has_next:
+                        continue
+                    raise JavBusPageError("placeholder image")
+                target.write_bytes(response.content)
+                if is_unpadded:
+                    self._remember_unpadded_plot(dir_key)
+                return target
+            raise JavBusPageError("placeholder image")
+        except (httpx.HTTPError, JavBusPageError) as exc:
+            target.unlink(missing_ok=True)
+            logger.warning(
+                "JavBus 剧照下载失败 movie_number={} url={} detail={}",
+                movie_number,
+                failed_url,
+                exc,
+            )
+            raise
+        except OSError as exc:
+            target.unlink(missing_ok=True)
+            logger.warning(
+                "JavBus 剧照写入失败 movie_number={} url={} detail={}",
+                movie_number,
+                failed_url,
+                exc,
+            )
+            raise
+
+    def _fetch_image(self, url: str, referer: str) -> httpx.Response:
         response = self.client.get(
             urljoin(BASE_URL, url),
             headers={**_HEADERS, "Referer": referer},
             follow_redirects=True,
         )
         response.raise_for_status()
+        return response
+
+    def _download_image(self, url: str, target: Path, referer: str) -> Path:
+        response = self._fetch_image(url, referer)
         target.write_bytes(response.content)
         return target

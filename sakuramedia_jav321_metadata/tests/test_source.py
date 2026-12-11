@@ -268,3 +268,95 @@ def test_fetch_metadata_and_fetch_movie_handle_partial_dmm_and_images(
     assert len(movie.plot_image_paths) == 2
 
     assert source.fetch_metadata("UNKNOWN-999") is None
+
+
+def test_download_image_falls_back_dmm_padded_plot_and_reuses_unpadded_dir(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if request.url.path in {
+            "/digital/video/118abp00581/118abp00581jp-1.jpg",
+            "/digital/video/118abp00581/118abp00581jp-2.jpg",
+            "/digital/video/118abp00581/118abp00581pl.jpg",
+        }:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        if request.url.host == "pics.dmm.com":
+            return httpx.Response(200, content=b"placeholder")
+        if request.url.path in {
+            "/digital/video/118abp581/118abp581jp-1.jpg",
+            "/digital/video/118abp581/118abp581jp-2.jpg",
+        }:
+            return httpx.Response(200, content=b"real-dmm-plot")
+        return httpx.Response(404)
+
+    source = _source(tmp_path, handler)
+    plot1 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+            referer="https://jp.jav321.com/video/118abp00581",
+        ),
+        tmp_path / "plot-01.jpg",
+    )
+    plot2 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-2.jpg",
+            referer="https://jp.jav321.com/video/118abp00581",
+        ),
+        tmp_path / "plot-02.jpg",
+    )
+    assert plot1.read_bytes() == b"real-dmm-plot"
+    assert plot2.read_bytes() == b"real-dmm-plot"
+
+    # 封面不走剧照去零改写，命中占位图直接失败且不落盘。
+    cover_target = tmp_path / "cover.jpg"
+    with pytest.raises(Jav321Error, match="placeholder"):
+        source.download_image(
+            PluginImageRef(
+                url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581pl.jpg",
+                referer="https://jp.jav321.com/video/118abp00581",
+            ),
+            cover_target,
+        )
+    assert not cover_target.exists()
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abp581/118abp581jp-1.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abp581/118abp581jp-2.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581pl.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+    ]
+
+
+def test_download_image_raises_when_dmm_plot_and_fallback_are_placeholders(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pics.dmm.co.jp":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        return httpx.Response(200, content=b"placeholder")
+
+    source = _source(tmp_path, handler)
+    target = tmp_path / "plot-01.jpg"
+    with pytest.raises(Jav321Error, match="placeholder"):
+        source.download_image(
+            PluginImageRef(
+                url="https://pics.dmm.co.jp/digital/video/118abp00581/118abp00581jp-1.jpg",
+                referer="https://jp.jav321.com/video/118abp00581",
+            ),
+            target,
+        )
+    assert not target.exists()

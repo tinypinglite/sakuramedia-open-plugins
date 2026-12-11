@@ -579,3 +579,72 @@ def test_fetch_movie_raises_when_cover_redirects_to_now_printing(
         _source(tmp_path, handler).fetch_movie("SSIS-001")
     tmp_root = tmp_path / "data" / "metadata-tmp"
     assert not tmp_root.exists() or list(tmp_root.iterdir()) == []
+
+
+def test_download_image_falls_back_dmm_padded_plot_and_reuses_unpadded_dir(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+    captured_referers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if request.url.host == "jp.netcdn.space":
+            captured_referers.append(request.headers.get("referer"))
+        if request.url.path in {
+            "/digital/video/118abp00581/118abp00581jp-1.jpg",
+            "/digital/video/118abp00581/118abp00581jp-2.jpg",
+            "/digital/video/118abw00041/118abw00041jp-1.jpg",
+        }:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        if request.url.host == "pics.dmm.com":
+            return httpx.Response(200, content=b"placeholder")
+        if request.url.path in {
+            "/digital/video/118abp581/118abp581jp-1.jpg",
+            "/digital/video/118abp581/118abp581jp-2.jpg",
+            "/digital/video/118abw041/118abw041jp-1.jpg",
+        }:
+            return httpx.Response(200, content=b"real-netcdn-plot")
+        return httpx.Response(404)
+
+    source = _source(tmp_path, handler)
+    plot1 = source.download_image(
+        PluginImageRef(
+            url="https://jp.netcdn.space/digital/video/118abp00581/118abp00581jp-1.jpg",
+            referer="https://avmoo.shop/",
+        ),
+        tmp_path / "plot-01.jpg",
+    )
+    plot2 = source.download_image(
+        PluginImageRef(
+            url="https://jp.netcdn.space/digital/video/118abp00581/118abp00581jp-2.jpg",
+            referer="https://avmoo.shop/",
+        ),
+        tmp_path / "plot-02.jpg",
+    )
+    abw_plot = source.download_image(
+        PluginImageRef(
+            url="https://jp.netcdn.space/digital/video/118abw00041/118abw00041jp-1.jpg",
+            referer="https://avmoo.shop/",
+        ),
+        tmp_path / "abw-01.jpg",
+    )
+
+    assert plot1.read_bytes() == b"real-netcdn-plot"
+    assert plot2.read_bytes() == b"real-netcdn-plot"
+    assert abw_plot.read_bytes() == b"real-netcdn-plot"
+    assert captured_referers == ["https://avmoo.shop/"] * 5
+    assert requested_urls == [
+        "https://jp.netcdn.space/digital/video/118abp00581/118abp00581jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://jp.netcdn.space/digital/video/118abp581/118abp581jp-1.jpg",
+        "https://jp.netcdn.space/digital/video/118abp581/118abp581jp-2.jpg",
+        "https://jp.netcdn.space/digital/video/118abw00041/118abw00041jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://jp.netcdn.space/digital/video/118abw041/118abw041jp-1.jpg",
+    ]

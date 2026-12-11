@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -55,6 +57,13 @@ _URL_LANG = {"zh-CN": "cn", "en": "en", "ja": "ja"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _PLACEHOLDER_URL_MARKER = "now_printing"
 _PLACEHOLDER_IMAGE_MD5S = frozenset({"f591f3826a1085af5cdeeca250b2c97a"})
+# DMM 镜像图床部分旧片剧照挂在 3 位 CID 路径（如 118abp581 / 118abp001），5 位补零路径会 302 到占位图。
+_DMM_PADDED_PLOT_PATH = re.compile(
+    r"^(?P<base>/digital/video/)(?P<prefix>[a-z0-9_]*?[a-z]+)00(?P<number>\d{3})"
+    r"/(?P=prefix)00(?P=number)(?P<tail>jp-\d+\.(?:jpe?g|png|webp|gif))$",
+    re.IGNORECASE,
+)
+_MAX_UNPADDED_PLOT_DIRS = 256
 _API_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -170,6 +179,35 @@ def _suffix(url: str) -> str:
     return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
 
 
+def _rewrite_dmm_padded_plot_url(url: str) -> tuple[str, str] | None:
+    """将 DMM 镜像图床 5 位补零剧照 URL 改写为去两位前导零的 3 位路径，并返回同片目录键。"""
+    parts = urlsplit(url)
+    normalized_path = re.sub(r"/{2,}", "/", parts.path)
+    matched = _DMM_PADDED_PLOT_PATH.match(normalized_path)
+    if matched is None:
+        return None
+    base = matched.group("base")
+    prefix = matched.group("prefix")
+    number = matched.group("number")
+    tail = matched.group("tail")
+    dir_key = f"{(parts.hostname or '').lower()}{base}{prefix}00{number}".lower()
+    short_cid = f"{prefix}{number}"
+    rewritten_path = f"{base}{short_cid}/{short_cid}{tail}"
+    rewritten_url = urlunsplit(
+        (parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment)
+    )
+    return dir_key, rewritten_url
+
+
+def _is_placeholder_image(response: httpx.Response) -> bool:
+    if _PLACEHOLDER_URL_MARKER in response.url.path.lower():
+        return True
+    return (
+        bool(response.content)
+        and hashlib.md5(response.content).hexdigest() in _PLACEHOLDER_IMAGE_MD5S
+    )
+
+
 def parse_movie(
     item: object,
     requested: str,
@@ -267,6 +305,20 @@ class AvmooMetadataSource:
             timeout=timeout_seconds, follow_redirects=True
         )
         self._actor_stars: dict[tuple[int, tuple[str, ...]], str] = {}
+        self._unpadded_plot_dirs_lock = threading.Lock()
+        self._unpadded_plot_dirs: dict[str, None] = {}
+
+    def _prefer_unpadded_plot(self, dir_key: str) -> bool:
+        with self._unpadded_plot_dirs_lock:
+            return dir_key in self._unpadded_plot_dirs
+
+    def _remember_unpadded_plot(self, dir_key: str) -> None:
+        with self._unpadded_plot_dirs_lock:
+            if dir_key in self._unpadded_plot_dirs:
+                return
+            if len(self._unpadded_plot_dirs) >= _MAX_UNPADDED_PLOT_DIRS:
+                self._unpadded_plot_dirs.pop(next(iter(self._unpadded_plot_dirs)))
+            self._unpadded_plot_dirs[dir_key] = None
 
     def _resolved_language(self) -> str:
         if self.language in METADATA_LANGUAGES:
@@ -478,16 +530,37 @@ class AvmooMetadataSource:
             if referer
             else _IMAGE_HEADERS
         )
-        response = self.client.get(url, headers=headers)
-        response.raise_for_status()
-        if _PLACEHOLDER_URL_MARKER in response.url.path.lower():
-            raise AvmooError("placeholder image")
-        if not response.content:
-            raise AvmooError("empty image")
-        if hashlib.md5(response.content).hexdigest() in _PLACEHOLDER_IMAGE_MD5S:
-            raise AvmooError("placeholder image")
-        target.write_bytes(response.content)
-        return target
+        rewritten = _rewrite_dmm_padded_plot_url(url)
+        if rewritten is None:
+            dir_key: str | None = None
+            candidates: tuple[tuple[str, bool], ...] = ((url, False),)
+        else:
+            dir_key, unpadded_url = rewritten
+            candidates = (
+                ((unpadded_url, True), (url, False))
+                if self._prefer_unpadded_plot(dir_key)
+                else ((url, False), (unpadded_url, True))
+            )
+        for index, (candidate_url, is_unpadded) in enumerate(candidates):
+            has_next = index + 1 < len(candidates)
+            try:
+                response = self.client.get(candidate_url, headers=headers)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if has_next and exc.response.status_code == 404:
+                    continue
+                raise
+            if _is_placeholder_image(response):
+                if has_next:
+                    continue
+                raise AvmooError("placeholder image")
+            if not response.content:
+                raise AvmooError("empty image")
+            target.write_bytes(response.content)
+            if is_unpadded and dir_key is not None:
+                self._remember_unpadded_plot(dir_key)
+            return target
+        raise AvmooError("placeholder image")
 
     def _resolve_star(self, query: PluginActorMovieQuery) -> dict | None:
         names = tuple(
