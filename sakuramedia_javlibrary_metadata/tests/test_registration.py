@@ -28,7 +28,7 @@ def test_manifest_is_valid() -> None:
 
     assert manifest.plugin_id == PLUGIN_ID
     assert manifest.display_name == DISPLAY_NAME
-    assert manifest.version == "0.1.1"
+    assert manifest.version == "0.2.0-beta.1"
     assert manifest.host_api_version == HOST_API_VERSION
     assert manifest.settings_model == "Settings"
 
@@ -54,7 +54,7 @@ def test_registration_matches_manifest(tmp_path: Path) -> None:
 
     assert registration.plugin_id == PLUGIN_ID
     assert registration.display_name == DISPLAY_NAME
-    assert registration.version == "0.1.1"
+    assert registration.version == "0.2.0-beta.1"
     assert registration.host_api_version == HOST_API_VERSION
     assert registration.test_movie_number == "SSNI-888"
     assert {extension.key for extension in registration.extensions} == {

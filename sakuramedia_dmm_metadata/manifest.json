@@ -10,7 +10,7 @@
     "zh-CN": "按番号从 DMM / FANZA 提供影片元数据。",
     "en": "Provides movie metadata from DMM / FANZA by movie number."
   },
-  "version": "0.1.2",
+  "version": "0.2.0-beta.1",
   "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
