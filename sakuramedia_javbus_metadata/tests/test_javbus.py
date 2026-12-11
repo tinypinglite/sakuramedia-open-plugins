@@ -427,3 +427,110 @@ def test_fetch_movie_cleans_up_delivery_when_cover_fails(tmp_path: Path) -> None
         source.fetch_movie("SSIS-001")
     delivery_root = tmp_path / "data" / "metadata-tmp"
     assert not delivery_root.exists() or not list(delivery_root.iterdir())
+
+
+def _prestige_html(*plot_urls: str) -> str:
+    samples = "".join(
+        f'<a class="sample-box" href="{url}">'
+        '<div class="photo-frame"><img src="/pics/sample/8bmq_1.jpg"></div></a>'
+        for url in plot_urls
+    )
+    return f"""
+<h3>ABW-073 测试影片</h3>
+<a class="bigImage" href="/pics/cover/8bmq_b.jpg"><img src="/pics/cover/8bmq_b.jpg"></a>
+<p><span class="header">識別碼:</span> ABW-073</p>
+<p><span class="header">發行日期:</span> 2021-04-02</p>
+<p><span class="header">長度:</span> 145分鐘</p>
+<div id="sample-waterfall">{samples}</div>
+"""
+
+
+def test_fetch_movie_rewrites_prestige_plot_url_on_failure(tmp_path: Path) -> None:
+    html = _prestige_html(
+        "https://www.prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_0_abw-073.jpg",
+        "http://prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_1_abw-073.jpg",
+        "https://www.prestige-av.com/images/other/ignored.jpg",
+    )
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if request.url.path == "/ABW-073":
+            return httpx.Response(200, text=html)
+        if request.url.path == "/pics/cover/8bmq_b.jpg":
+            return httpx.Response(200, content=b"cover-bytes")
+        if request.url.host == "image.mgstage.com":
+            return httpx.Response(200, content=b"mgs-plot-bytes")
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    metadata = source.fetch_movie("abw-073")
+
+    assert metadata is not None
+    assert len(metadata.plot_image_paths) == 2
+    assert [Path(p).read_bytes() for p in metadata.plot_image_paths] == [
+        b"mgs-plot-bytes",
+        b"mgs-plot-bytes",
+    ]
+    assert requested_urls == [
+        "https://www.javbus.com/ABW-073",
+        "https://www.javbus.com/pics/cover/8bmq_b.jpg",
+        "https://www.prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_0_abw-073.jpg",
+        "https://image.mgstage.com/images/prestige/abw/073/cap_e_0_abw-073.jpg",
+        "http://prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_1_abw-073.jpg",
+        "https://image.mgstage.com/images/prestige/abw/073/cap_e_1_abw-073.jpg",
+        "https://www.prestige-av.com/images/other/ignored.jpg",
+    ]
+
+
+def test_fetch_movie_keeps_original_prestige_plot_when_reachable(
+    tmp_path: Path,
+) -> None:
+    html = _prestige_html(
+        "https://www.prestige-av.com/images/corner/goods/prestige/abw/073/cap_e_0_abw-073.jpg",
+    )
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.path == "/ABW-073":
+            return httpx.Response(200, text=html)
+        if request.url.path == "/pics/cover/8bmq_b.jpg":
+            return httpx.Response(200, content=b"cover-bytes")
+        if request.url.host == "www.prestige-av.com":
+            return httpx.Response(200, content=b"origin-plot-bytes")
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    metadata = source.fetch_movie("ABW-073")
+
+    assert metadata is not None
+    assert len(metadata.plot_image_paths) == 1
+    assert Path(metadata.plot_image_paths[0]).read_bytes() == b"origin-plot-bytes"
+    assert "image.mgstage.com" not in hosts
+
+
+def test_fetch_movie_skips_plot_when_prestige_fallback_also_fails(
+    tmp_path: Path,
+) -> None:
+    html = _prestige_html(
+        "https://www.prestige-av.com/images/corner/goods/prestige/hrv/040/cap_e_0_hrv-040.jpg",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ABW-073":
+            return httpx.Response(200, text=html)
+        if request.url.path == "/pics/cover/8bmq_b.jpg":
+            return httpx.Response(200, content=b"cover-bytes")
+        if request.url.host == "image.mgstage.com":
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    source = _build_source(tmp_path, handler)
+    metadata = source.fetch_movie("ABW-073")
+
+    assert metadata is not None
+    assert metadata.plot_image_paths == []
+    cover_dir = Path(metadata.cover_image_path).parent
+    assert [p.name for p in cover_dir.iterdir()] == ["cover.jpg"]

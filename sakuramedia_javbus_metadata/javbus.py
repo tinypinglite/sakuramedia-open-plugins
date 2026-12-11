@@ -9,7 +9,7 @@ from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -52,6 +52,10 @@ _ACTOR_HEADERS = {
     "Cookie": "dv=1; existmag=all",
 }
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_PRESTIGE_HOSTS = frozenset({"www.prestige-av.com", "prestige-av.com"})
+_PRESTIGE_PLOT_PREFIX = "/images/corner/goods/"
+_MGSTAGE_IMAGE_HOST = "image.mgstage.com"
+_MGSTAGE_PLOT_PREFIX = "/images/"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # 同号影片重发时 JavBus 用 `START-649_2026-10-13` 区分，番号本体不含日期。
 _NUMBER_DATE_SUFFIX = re.compile(r"_\d{4}-\d{2}-\d{2}$")
@@ -139,6 +143,22 @@ def _clean_title(
 def _suffix(url: str) -> str:
     suffix = Path(urlsplit(url).path).suffix.lower()
     return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
+
+
+def _rewrite_prestige_plot_url(url: str) -> str | None:
+    """将 JavBus 上已失效的 Prestige 旧图床路径改写为 MGS 镜像地址。"""
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() not in _PRESTIGE_HOSTS:
+        return None
+    if (
+        not parts.path.startswith(_PRESTIGE_PLOT_PREFIX)
+        or len(parts.path) <= len(_PRESTIGE_PLOT_PREFIX)
+    ):
+        return None
+    rewritten_path = _MGSTAGE_PLOT_PREFIX + parts.path[len(_PRESTIGE_PLOT_PREFIX) :]
+    return urlunsplit(
+        ("https", _MGSTAGE_IMAGE_HOST, rewritten_path, parts.query, parts.fragment)
+    )
 
 
 class _PageParser(HTMLParser):
@@ -581,10 +601,11 @@ class JavBusMetadataSource:
             plot_paths: list[Path] = []
             for index, href in enumerate(parsed.plot_hrefs, start=1):
                 target = request_dir / f"plot-{index:02d}{_suffix(href)}"
-                try:
-                    plot_paths.append(self._download_image(href, target, details_url))
-                except (httpx.HTTPError, OSError):
-                    target.unlink(missing_ok=True)
+                downloaded = self._download_plot_image(
+                    parsed.movie_number, href, target, details_url
+                )
+                if downloaded is not None:
+                    plot_paths.append(downloaded)
             return PluginMovieMetadata(
                 movie_number=parsed.movie_number,
                 title=parsed.title,
@@ -603,6 +624,43 @@ class JavBusMetadataSource:
         except Exception:
             shutil.rmtree(request_dir, ignore_errors=True)
             raise
+
+    def _download_plot_image(
+        self,
+        movie_number: str,
+        url: str,
+        target: Path,
+        referer: str,
+    ) -> Path | None:
+        try:
+            return self._download_image(url, target, referer)
+        except httpx.HTTPError as exc:
+            failure: Exception = exc
+            failed_url = url
+            fallback_url = _rewrite_prestige_plot_url(url)
+            if fallback_url is not None:
+                try:
+                    return self._download_image(fallback_url, target, referer)
+                except (httpx.HTTPError, OSError) as fallback_exc:
+                    failure = fallback_exc
+                    failed_url = fallback_url
+            target.unlink(missing_ok=True)
+            logger.warning(
+                "JavBus 剧照下载失败 movie_number={} url={} detail={}",
+                movie_number,
+                failed_url,
+                failure,
+            )
+            return None
+        except OSError as exc:
+            target.unlink(missing_ok=True)
+            logger.warning(
+                "JavBus 剧照写入失败 movie_number={} url={} detail={}",
+                movie_number,
+                url,
+                exc,
+            )
+            return None
 
     def _download_image(self, url: str, target: Path, referer: str) -> Path:
         response = self.client.get(
