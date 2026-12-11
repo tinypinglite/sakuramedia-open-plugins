@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   validate:
+    if: github.event.release.tag_name != 'r18dev-dataset'
     runs-on: ubuntu-latest
     outputs:
       plugin_id: ${{ steps.meta.outputs.plugin_id }}

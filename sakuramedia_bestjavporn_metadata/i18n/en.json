@@ -1,9 +1,0 @@
-{
-  "manifest.display_name": "BestJavPorn",
-  "settings.timeout_seconds.title": "Request timeout (seconds)",
-  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
-  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 2 seconds",
-  "errors.invalid_response": "BestJavPorn returned data that could not be recognized",
-  "errors.missing_required_fields": "The BestJavPorn page is missing the release date, duration, or cover",
-  "errors.verification_required": "BestJavPorn requires browser verification; this lookup was not performed"
-}

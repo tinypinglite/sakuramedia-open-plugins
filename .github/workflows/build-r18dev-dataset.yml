@@ -1,0 +1,171 @@
+name: Build R18.dev Dataset
+
+on:
+  schedule:
+    # R18.dev 每周二 03:00-04:00 UTC 发布新 dump；05:00 UTC 检查并构建。
+    - cron: '0 5 * * 2'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if dump date and schema version are unchanged'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-r18dev-dataset
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: r18dev-dataset
+      DUMP_LATEST_URL: https://r18.dev/dumps/latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Resolve latest upstream dump and check existing release
+        id: probe
+        env:
+          FORCE_BUILD: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+          req = urllib.request.Request(
+              os.environ["DUMP_LATEST_URL"],
+              headers={"User-Agent": "sakuramedia-r18dev-dataset-builder/1.0"},
+          )
+          try:
+              opener.open(req, timeout=30)
+              raise SystemExit("expected redirect from r18.dev/dumps/latest")
+          except urllib.error.HTTPError as err:
+              if err.code not in (301, 302, 303, 307, 308):
+                  raise
+              source_url = err.headers.get("Location") or ""
+
+          matched = re.search(r"(\d{4}-\d{2}-\d{2})", source_url)
+          if not source_url or matched is None:
+              raise SystemExit(f"cannot extract dump date from redirect: {source_url!r}")
+          dump_date = matched.group(1)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          manifest_url = f"https://github.com/{repo}/releases/download/{tag}/dataset-manifest.json"
+          current_date = ""
+          current_schema = 0
+          try:
+              with urllib.request.urlopen(manifest_url, timeout=20) as resp:
+                  existing = json.load(resp)
+              current_date = str(existing.get("dump_date") or "")
+              current_schema = int(existing.get("schema_version") or 0)
+          except Exception:
+              pass
+
+          force = os.environ.get("FORCE_BUILD", "false").lower() == "true"
+          needs_build = force or current_date != dump_date or current_schema != 1
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"source_url={source_url}\n")
+              out.write(f"dump_date={dump_date}\n")
+              out.write(f"needs_build={'true' if needs_build else 'false'}\n")
+          print(f"upstream={dump_date} current={current_date or 'none'} schema={current_schema} needs_build={needs_build}")
+          PY
+
+      - name: Download upstream dump
+        if: steps.probe.outputs.needs_build == 'true'
+        env:
+          SOURCE_URL: ${{ steps.probe.outputs.source_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/r18dev
+          curl -fSL -C - --retry 5 --retry-delay 5 --retry-all-errors \
+            -o build/r18dev/upstream.sql.gz "$SOURCE_URL"
+          ls -lh build/r18dev/upstream.sql.gz
+
+      - name: Build compact SQLite dataset
+        if: steps.probe.outputs.needs_build == 'true'
+        env:
+          SOURCE_URL: ${{ steps.probe.outputs.source_url }}
+          DUMP_DATE: ${{ steps.probe.outputs.dump_date }}
+          DOWNLOAD_URL: https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/r18dev.sqlite3.gz
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/build_r18dev_dataset.py \
+            --dump build/r18dev/upstream.sql.gz \
+            --output-dir build/r18dev/dist \
+            --dump-date "$DUMP_DATE" \
+            --source-url "$SOURCE_URL" \
+            --download-url "$DOWNLOAD_URL" \
+            --min-videos 500000
+          ls -lh build/r18dev/dist
+
+      - name: Sanity check built dataset
+        if: steps.probe.outputs.needs_build == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sqlite3
+
+          conn = sqlite3.connect("file:build/r18dev/dist/r18dev.sqlite3?mode=ro", uri=True)
+          meta = dict(conn.execute("SELECT key, value FROM _meta").fetchall())
+          assert meta.get("schema_version") == "1", meta
+          ssis = conn.execute(
+              "SELECT content_id, dvd_id, title_ja, title_en FROM videos WHERE dvd_key = ?",
+              ("SSIS-1",),
+          ).fetchone()
+          assert ssis is not None and ssis[2], ssis
+          abp = conn.execute(
+              "SELECT content_id, dvd_id, title_ja, title_en FROM videos WHERE dvd_key = ?",
+              ("ABP-539",),
+          ).fetchone()
+          assert abp is not None and abp[2] and abp[3], abp
+          simm = conn.execute(
+              "SELECT content_id, title_ja, release_date, runtime_mins FROM videos WHERE content_id = ?",
+              ("simm729",),
+          ).fetchone()
+          assert simm is not None and simm[1], simm
+          print("SANITY_OK", meta, ssis[0], abp[0], simm[0])
+          PY
+
+      - name: Publish rolling dataset release
+        if: steps.probe.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DUMP_DATE: ${{ steps.probe.outputs.dump_date }}
+        run: |
+          set -euo pipefail
+          title="R18.dev Dataset ($DUMP_DATE)"
+          notes="Automated weekly compact SQLite dataset built from R18.dev CC0 dump ($DUMP_DATE)."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              build/r18dev/dist/r18dev.sqlite3.gz \
+              build/r18dev/dist/dataset-manifest.json \
+              --clobber
+            gh release edit "$RELEASE_TAG" --title "$title" --notes "$notes"
+          else
+            gh release create "$RELEASE_TAG" \
+              build/r18dev/dist/r18dev.sqlite3.gz \
+              build/r18dev/dist/dataset-manifest.json \
+              --target main \
+              --title "$title" \
+              --notes "$notes"
+          fi
