@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from src.plugins import PluginImageRef
 
 from sakuramedia_r18dev_metadata.dataset import dataset_db_path
 from sakuramedia_r18dev_metadata.source import (
@@ -13,6 +14,8 @@ from sakuramedia_r18dev_metadata.source import (
     R18DevMetadataSource,
     canonical_dvd_key,
     expand_gallery_urls,
+    large_cover_url,
+    large_sample_url,
     resolve_image_url,
 )
 
@@ -49,6 +52,52 @@ def test_url_and_code_helpers() -> None:
         "https://pics.dmm.co.jp/digital/amateur/simm729/simm729jp-002.jpg",
         "https://pics.dmm.co.jp/digital/amateur/simm729/simm729jp-003.jpg",
     )
+    # DMM 缩略封面（ps/pt）与缩略剧照（-N / js-N）自动升级为高清大图。
+    assert (
+        large_cover_url(
+            "https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272ps.jpg"
+        )
+        == "https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272pl.jpg"
+    )
+    assert (
+        large_cover_url(
+            "https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272pt.jpg"
+        )
+        == "https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272pl.jpg"
+    )
+    assert (
+        large_cover_url(
+            "https://pics.dmm.co.jp/digital/amateur/simm729/simm729jp.jpg"
+        )
+        == "https://pics.dmm.co.jp/digital/amateur/simm729/simm729jp.jpg"
+    )
+    assert (
+        large_cover_url("https://cdn.example.test/coverps.jpg")
+        == "https://cdn.example.test/coverps.jpg"
+    )
+    assert (
+        large_sample_url(
+            "https://pics.dmm.co.jp/digital/video/118abf272/118abf272-1.jpg"
+        )
+        == "https://pics.dmm.co.jp/digital/video/118abf272/118abf272jp-1.jpg"
+    )
+    assert (
+        large_sample_url(
+            "https://pics.dmm.co.jp/digital/video/118abf272/118abf272js-2.jpg"
+        )
+        == "https://pics.dmm.co.jp/digital/video/118abf272/118abf272jp-2.jpg"
+    )
+    assert expand_gallery_urls(
+        "mono/movie/adult/118abf272/118abf272ps",
+        "digital/video/118abf272/118abf272-|1|2",
+    ) == (
+        "https://pics.dmm.co.jp/digital/video/118abf272/118abf272jp-1.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abf272/118abf272jp-2.jpg",
+    )
+    assert expand_gallery_urls(
+        "mono/movie/adult/118abf272/118abf272ps",
+        "!digital/video/118abf272/118abf272-1",
+    ) == ("https://pics.dmm.co.jp/digital/video/118abf272/118abf272jp-1.jpg",)
 
 
 def test_missing_dataset_returns_none_gracefully(tmp_path: Path) -> None:
@@ -184,4 +233,214 @@ def test_fetch_movie_downloads_cover_and_plots(tmp_path: Path) -> None:
     assert len(movie.plot_image_paths) == 2
     assert all(Path(p).is_file() for p in movie.plot_image_paths)
     assert len(fetched_urls) == 4
+    client.close()
+
+
+def test_download_image_falls_back_dmm_padded_plot_and_reuses_unpadded_dir(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if request.url.path in {
+            "/digital/video/118abw00041/118abw00041jp-1.jpg",
+            "/digital/video/118abw00041/118abw00041jp-2.jpg",
+            "/digital/video/118bgn00039/118bgn00039jp-1.jpg",
+        }:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        if request.url.host == "pics.dmm.com":
+            return httpx.Response(200, content=b"placeholder")
+        if request.url.path in {
+            "/digital/video/118abw041/118abw041jp-1.jpg",
+            "/digital/video/118abw041/118abw041jp-2.jpg",
+            "/digital/video/118bgn039/118bgn039jp-1.jpg",
+        }:
+            return httpx.Response(200, content=b"real-dmm-plot")
+        return httpx.Response(404)
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    source = R18DevMetadataSource(
+        data_dir=tmp_path / "data",
+        timeout_seconds=10,
+        i18n=DummyI18n("zh-CN"),
+        client=client,
+    )
+    plot1 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abw00041/118abw00041jp-1.jpg"
+        ),
+        tmp_path / "plot-01.jpg",
+    )
+    plot2 = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118abw00041/118abw00041jp-2.jpg"
+        ),
+        tmp_path / "plot-02.jpg",
+    )
+    bgn_plot = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/118bgn00039/118bgn00039jp-1.jpg"
+        ),
+        tmp_path / "bgn-01.jpg",
+    )
+
+    assert plot1.read_bytes() == b"real-dmm-plot"
+    assert plot2.read_bytes() == b"real-dmm-plot"
+    assert bgn_plot.read_bytes() == b"real-dmm-plot"
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/digital/video/118abw00041/118abw00041jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abw041/118abw041jp-1.jpg",
+        "https://pics.dmm.co.jp/digital/video/118abw041/118abw041jp-2.jpg",
+        "https://pics.dmm.co.jp/digital/video/118bgn00039/118bgn00039jp-1.jpg",
+        "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg",
+        "https://pics.dmm.co.jp/digital/video/118bgn039/118bgn039jp-1.jpg",
+    ]
+    client.close()
+
+
+def test_download_image_raises_when_dmm_plot_and_fallback_are_placeholders(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pics.dmm.co.jp":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
+                },
+            )
+        return httpx.Response(200, content=b"placeholder")
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    source = R18DevMetadataSource(
+        data_dir=tmp_path / "data",
+        timeout_seconds=10,
+        i18n=DummyI18n("zh-CN"),
+        client=client,
+    )
+    target = tmp_path / "nested" / "plot-01.jpg"
+    with pytest.raises(R18DevError, match="placeholder"):
+        source.download_image(
+            PluginImageRef(
+                url="https://pics.dmm.co.jp/digital/video/118abc00001/118abc00001jp-1.jpg"
+            ),
+            target,
+        )
+    assert not target.exists()
+    client.close()
+
+
+def test_download_image_keeps_original_dmm_plot_when_reachable(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, content=b"origin-dmm-plot")
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    source = R18DevMetadataSource(
+        data_dir=tmp_path / "data",
+        timeout_seconds=10,
+        i18n=DummyI18n("zh-CN"),
+        client=client,
+    )
+    written = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/ssis00001/ssis00001jp-1.jpg"
+        ),
+        tmp_path / "plot-01.jpg",
+    )
+
+    assert written.read_bytes() == b"origin-dmm-plot"
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/digital/video/ssis00001/ssis00001jp-1.jpg"
+    ]
+    client.close()
+
+
+def test_download_image_upgrades_small_cover_and_falls_back_when_pl_missing(
+    tmp_path: Path,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if request.url.path == "/mono/movie/adult/118abf272/118abf272pl.jpg":
+            return httpx.Response(200, content=b"hd-cover")
+        if request.url.path == "/digital/video/5013tsds43015/5013tsds43015pl.jpg":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://imgsrc.dmm.com/pics/mono/movie/n/now_printing/now_printing.jpg?w=800&h=800"
+                },
+            )
+        if request.url.host == "imgsrc.dmm.com":
+            return httpx.Response(200, content=b"resized-placeholder")
+        if request.url.path == "/digital/video/5013tsds43015/5013tsds43015ps.jpg":
+            return httpx.Response(200, content=b"fallback-ps-cover")
+        if request.url.path == "/digital/video/5013tsds43037/5013tsds43037pl.jpg":
+            return httpx.Response(404)
+        if request.url.path == "/digital/video/5013tsds43037/5013tsds43037pt.jpg":
+            return httpx.Response(200, content=b"fallback-pt-cover")
+        return httpx.Response(404)
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    source = R18DevMetadataSource(
+        data_dir=tmp_path / "data",
+        timeout_seconds=10,
+        i18n=DummyI18n("zh-CN"),
+        client=client,
+    )
+
+    hd_cover = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272ps.jpg"
+        ),
+        tmp_path / "cover-hd.jpg",
+    )
+    ps_cover = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/5013tsds43015/5013tsds43015ps.jpg"
+        ),
+        tmp_path / "cover-ps.jpg",
+    )
+    pt_cover = source.download_image(
+        PluginImageRef(
+            url="https://pics.dmm.co.jp/digital/video/5013tsds43037/5013tsds43037pt.jpg"
+        ),
+        tmp_path / "cover-pt.jpg",
+    )
+
+    assert hd_cover.read_bytes() == b"hd-cover"
+    assert ps_cover.read_bytes() == b"fallback-ps-cover"
+    assert pt_cover.read_bytes() == b"fallback-pt-cover"
+    assert requested_urls == [
+        "https://pics.dmm.co.jp/mono/movie/adult/118abf272/118abf272pl.jpg",
+        "https://pics.dmm.co.jp/digital/video/5013tsds43015/5013tsds43015pl.jpg",
+        "https://imgsrc.dmm.com/pics/mono/movie/n/now_printing/now_printing.jpg?w=800&h=800",
+        "https://pics.dmm.co.jp/digital/video/5013tsds43015/5013tsds43015ps.jpg",
+        "https://pics.dmm.co.jp/digital/video/5013tsds43037/5013tsds43037pl.jpg",
+        "https://pics.dmm.co.jp/digital/video/5013tsds43037/5013tsds43037pt.jpg",
+    ]
     client.close()

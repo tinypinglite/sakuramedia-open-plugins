@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -34,6 +36,24 @@ METADATA_LANGUAGES = ("zh-CN", "en", "ja")
 _SPLIT_RIGHT_RE = re.compile(r"^([A-Z]*)0*(\d+)([A-Z]*)$")
 _COMPACT_CODE_RE = re.compile(r"^(\d*[A-Z]+)0*(\d+)([A-Z]*)$")
 _PLATFORM_PREFIX_RE = re.compile(r"^(\d{3})([A-Z]{2,10}-\d+[A-Z]*)$")
+_DMM_IMAGE_HOSTS = (".dmm.co.jp", ".dmm.com")
+_PLACEHOLDER_URL_MARKERS = ("now_printing", "/noimage/")
+_PLACEHOLDER_IMAGE_MD5S = frozenset({"f591f3826a1085af5cdeeca250b2c97a"})
+_COVER_SMALL_RE = re.compile(
+    r"^(?P<stem>.+?)(?:ps|pt)\.(?P<suffix>jpe?g|png|webp|gif)$",
+    re.I,
+)
+_SAMPLE_IMAGE_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<index>\d+)\.(?P<suffix>jpe?g|png|webp|gif)$",
+    re.I,
+)
+# DMM 图床部分旧片剧照挂在 3 位 CID 路径（如 118abw041 / 118abp581），5 位补零路径会 302 到占位图。
+_DMM_PADDED_PLOT_PATH = re.compile(
+    r"^(?P<base>/digital/video/)(?P<prefix>[a-z0-9_]*?[a-z]+)00(?P<number>\d{3})"
+    r"/(?P=prefix)00(?P=number)(?P<tail>jp-\d+\.(?:jpe?g|png|webp|gif))$",
+    re.IGNORECASE,
+)
+_MAX_UNPADDED_PLOT_DIRS = 256
 _IMAGE_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -141,6 +161,88 @@ def candidate_content_ids(requested: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _is_dmm_image_host(hostname: str | None) -> bool:
+    host = (hostname or "").lower()
+    return any(host.endswith(suffix) for suffix in _DMM_IMAGE_HOSTS)
+
+
+def large_cover_url(url: str) -> str:
+    """将 DMM 竖版缩略封面（``*ps.jpg`` / ``*pt.jpg``）推测升级为高清完整封面（``*pl.jpg``）。"""
+    parts = urlsplit(url)
+    if not _is_dmm_image_host(parts.hostname):
+        return url
+    path = PurePosixPath(parts.path)
+    matched = _COVER_SMALL_RE.match(path.name)
+    if matched is None:
+        return url
+    name = f"{matched.group('stem')}pl.{matched.group('suffix')}"
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            str(path.with_name(name)),
+            parts.query,
+            parts.fragment,
+        )
+    )
+
+
+def large_sample_url(url: str) -> str:
+    """将 DMM 剧照缩略图（``*-1.jpg`` / ``*js-1.jpg``）推测升级为高清剧照（``*jp-1.jpg``）。"""
+    parts = urlsplit(url)
+    if not _is_dmm_image_host(parts.hostname):
+        return url
+    path = PurePosixPath(parts.path)
+    matched = _SAMPLE_IMAGE_RE.match(path.name)
+    if matched is None:
+        return url
+    stem = matched.group("stem")
+    if stem.lower().endswith("jp"):
+        return url
+    if stem.lower().endswith("js"):
+        stem = stem[:-2]
+    name = f"{stem}jp-{matched.group('index')}.{matched.group('suffix')}"
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            str(path.with_name(name)),
+            parts.query,
+            parts.fragment,
+        )
+    )
+
+
+def _rewrite_dmm_padded_plot_url(url: str) -> tuple[str, str] | None:
+    """将 DMM 5 位补零剧照 URL 改写为去两位前导零的 3 位路径，并返回同片目录键。"""
+    parts = urlsplit(url)
+    normalized_path = re.sub(r"/{2,}", "/", parts.path)
+    matched = _DMM_PADDED_PLOT_PATH.match(normalized_path)
+    if matched is None:
+        return None
+    base = matched.group("base")
+    prefix = matched.group("prefix")
+    number = matched.group("number")
+    tail = matched.group("tail")
+    dir_key = f"{(parts.hostname or '').lower()}{base}{prefix}00{number}".lower()
+    short_cid = f"{prefix}{number}"
+    rewritten_path = f"{base}{short_cid}/{short_cid}{tail}"
+    rewritten_url = urlunsplit(
+        (parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment)
+    )
+    return dir_key, rewritten_url
+
+
+def _is_placeholder_image(response: httpx.Response) -> bool:
+    lowered_path = response.url.path.lower()
+    if any(marker in lowered_path for marker in _PLACEHOLDER_URL_MARKERS):
+        return True
+    return (
+        bool(response.content)
+        and hashlib.md5(response.content).hexdigest() in _PLACEHOLDER_IMAGE_MD5S
+    )
+
+
 def resolve_image_url(raw_path: str | None) -> str | None:
     """将 dump 中的相对图床路径补全为完整的 DMM HTTPS 图片 URL。"""
     text = (raw_path or "").strip()
@@ -159,13 +261,13 @@ def expand_gallery_urls(
     jacket_path: str | None,
     gallery_spec: str | None,
 ) -> tuple[str, ...]:
-    """将精简库中的 ``gallery_spec`` 无损展开为完整剧照 URL 列表。"""
+    """将精简库中的 ``gallery_spec`` 无损展开为高清剧照 URL 列表。"""
     spec = (gallery_spec or "").strip()
     if not spec:
         return ()
     if spec.startswith("!"):
         url = resolve_image_url(spec[1:])
-        return (url,) if url else ()
+        return (large_sample_url(url),) if url else ()
 
     parts = spec.split("|")
     if len(parts) != 3:
@@ -193,7 +295,7 @@ def expand_gallery_urls(
         num_token = f"{index:0{width}d}" if width else str(index)
         url = resolve_image_url(f"{prefix}{num_token}")
         if url:
-            urls.append(url)
+            urls.append(large_sample_url(url))
     return tuple(urls)
 
 
@@ -282,6 +384,20 @@ class R18DevMetadataSource:
             follow_redirects=True,
         )
         self._logged_missing_db = False
+        self._unpadded_plot_dirs_lock = threading.Lock()
+        self._unpadded_plot_dirs: dict[str, None] = {}
+
+    def _prefer_unpadded_plot(self, dir_key: str) -> bool:
+        with self._unpadded_plot_dirs_lock:
+            return dir_key in self._unpadded_plot_dirs
+
+    def _remember_unpadded_plot(self, dir_key: str) -> None:
+        with self._unpadded_plot_dirs_lock:
+            if dir_key in self._unpadded_plot_dirs:
+                return
+            if len(self._unpadded_plot_dirs) >= _MAX_UNPADDED_PLOT_DIRS:
+                self._unpadded_plot_dirs.pop(next(iter(self._unpadded_plot_dirs)))
+            self._unpadded_plot_dirs[dir_key] = None
 
     def _resolved_language(self) -> str:
         if self.language in METADATA_LANGUAGES:
@@ -555,14 +671,45 @@ class R18DevMetadataSource:
             **_IMAGE_HEADERS,
             "Referer": image_ref.referer or _IMAGE_REFERER,
         }
-        response = self.client.get(image_ref.url, headers=headers)
-        response.raise_for_status()
-        if not response.content:
-            raise R18DevError("empty image")
+        dir_key: str | None = None
+        rewritten = _rewrite_dmm_padded_plot_url(image_ref.url)
+        if rewritten is not None:
+            dir_key, unpadded_url = rewritten
+            candidates: tuple[tuple[str, bool], ...] = (
+                ((unpadded_url, True), (image_ref.url, False))
+                if self._prefer_unpadded_plot(dir_key)
+                else ((image_ref.url, False), (unpadded_url, True))
+            )
+        else:
+            upgraded_cover = large_cover_url(image_ref.url)
+            candidates = (
+                ((upgraded_cover, False), (image_ref.url, False))
+                if upgraded_cover != image_ref.url
+                else ((image_ref.url, False),)
+            )
+
         target = Path(target_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(response.content)
-        return target
+        for index, (candidate_url, is_unpadded) in enumerate(candidates):
+            has_next = index + 1 < len(candidates)
+            try:
+                response = self.client.get(candidate_url, headers=headers)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if has_next and exc.response.status_code == 404:
+                    continue
+                raise
+            if _is_placeholder_image(response):
+                if has_next:
+                    continue
+                raise R18DevError(f"placeholder image: {response.url}")
+            if not response.content:
+                raise R18DevError("empty image")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(response.content)
+            if is_unpadded and dir_key is not None:
+                self._remember_unpadded_plot(dir_key)
+            return target
+        raise R18DevError("placeholder image")
 
     def fetch_movie(self, movie_number: str) -> PluginMovieMetadata | None:
         draft = self.fetch_metadata(movie_number)
