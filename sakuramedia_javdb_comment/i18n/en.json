@@ -8,5 +8,15 @@
   "settings.max_retries.title": "Maximum retries",
   "errors.auth_required": "JavDB login is required; configure the username and password in plugin settings",
   "errors.auth_failed": "JavDB login failed: {detail}",
+  "errors.captcha_unavailable": "JavDB captcha recognition is unavailable: {detail}",
+  "errors.captcha_failed": "JavDB captcha recognition failed after {attempts} attempts: {detail}",
+  "errors.captcha.onnxruntime_missing": "onnxruntime is not installed",
+  "errors.captcha.dependency_missing": "missing dependency ({detail})",
+  "errors.captcha.charset_invalid": "charset file is missing or invalid ({detail})",
+  "errors.captcha.model_load_failed": "model file is missing or failed to load ({detail})",
+  "errors.captcha.image_invalid": "captcha image is invalid or unreadable",
+  "errors.captcha.inference_failed": "model inference failed ({detail})",
+  "errors.captcha.decode_failed": "failed to decode a 5-letter captcha",
+  "errors.captcha.response_invalid": "invalid captcha response ({detail})",
   "errors.request_failed": "JavDB request failed: {detail}"
 }

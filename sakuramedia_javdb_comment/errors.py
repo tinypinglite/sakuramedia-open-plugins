@@ -10,6 +10,10 @@ class JavdbError(RuntimeError):
 class JavdbAuthError(JavdbError):
     """登录或登录态刷新失败。"""
 
+    def __init__(self, message: str, *, localized: bool = False):
+        self.localized = localized
+        super().__init__(message)
+
 
 class JavdbAuthRequiredError(JavdbAuthError):
     """需要登录但账号未配置，或匿名请求被拒绝。"""

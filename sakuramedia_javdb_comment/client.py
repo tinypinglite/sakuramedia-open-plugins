@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import time
@@ -13,22 +14,61 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from .auth import JavdbAuthManager, javdb_account_fingerprint
+from .captcha import CaptchaOcrError, CaptchaRecognizer
 from .errors import (
     JavdbAuthError,
     JavdbAuthRequiredError,
     JavdbRequestError,
 )
 from .id_cache import JavdbIdCache
+from .plugin_paths import plugin_root
 from .translations import Translator
 from .utils import normalize_movie_number
 
 
+def _login_token(body: Any) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data")
+    token = data.get("token") if isinstance(data, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _login_message(body: Any) -> str:
+    if not isinstance(body, dict):
+        return "login response missing token"
+    return str(body.get("message") or "login response missing token")
+
+
+def _captcha_required(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return False
+    action = str(body.get("action") or "")
+    message = str(body.get("message") or "")
+    return action in {"UpgradeRequired", "CaptchaRequired"} or any(
+        marker in message
+        for marker in ("驗證碼", "验证码", "更新 App", "更新App", "update the app")
+    )
+
+
+def _invalid_captcha(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return False
+    action = str(body.get("action") or "")
+    message = str(body.get("message") or "")
+    return action in {"InvalidCaptcha", "CaptchaError"} or any(
+        marker in message for marker in ("驗證碼錯誤", "验证码错误")
+    )
+
+
 class JavdbClient:
     API_PATH_SESSIONS = "/api/v1/sessions"
+    API_PATH_CAPTCHA = "/api/v1/auth/captcha"
     API_PATH_SEARCH = "/api/v2/search"
     API_PATH_MOVIE_REVIEWS = "/api/v1/movies/{javdb_id}/reviews"
 
     RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+    CAPTCHA_MAX_ATTEMPTS = 3
 
     DEVICE = {
         "device_name": "Android",
@@ -40,6 +80,16 @@ class JavdbClient:
         "app_version_number": "1.9.29",
     }
     DEVICE_UUID_NAMESPACE = uuid.UUID("5374dc5e-0f98-5235-9845-76cbc0ced71f")
+    # 验证码登录使用 App 当前版本参数；业务接口仍沿用上面的 DEVICE。
+    CAPTCHA_DEVICE = {
+        "device_name": "Pixel",
+        "device_model": "Pixel 6",
+        "platform": "android",
+        "system_version": "13",
+        "app_channel": "official",
+        "app_version": "official",
+        "app_version_number": "1.9.43",
+    }
 
     SEARCH_PARAMS = {
         "from_recent": "false",
@@ -65,6 +115,7 @@ class JavdbClient:
         max_retries: int,
         i18n: Translator,
         http_client: httpx.Client | None = None,
+        captcha_recognizer: CaptchaRecognizer | None = None,
     ):
         self.host = host
         self.username = username
@@ -74,6 +125,7 @@ class JavdbClient:
         state_dir = data_dir / "javdb"
         self._auth = JavdbAuthManager(state_dir / "session.json")
         self._id_cache = JavdbIdCache(state_dir / "ids.json")
+        self._captcha = captcha_recognizer or CaptchaRecognizer(plugin_root())
         self._account_fingerprint = javdb_account_fingerprint(
             host, username, password
         )
@@ -91,6 +143,7 @@ class JavdbClient:
         return bool(self.username and self.password)
 
     def close(self) -> None:
+        self._release_captcha_session()
         if self._owns_http:
             self._http.close()
 
@@ -335,9 +388,37 @@ class JavdbClient:
                 account_fingerprint=self._account_fingerprint,
             )
         except JavdbAuthError as exc:
+            if exc.localized:
+                raise
             raise JavdbAuthError(
-                self.i18n.t("errors.auth_failed", detail=str(exc))
+                self.i18n.t(
+                    "errors.auth_failed",
+                    default="JavDB login failed: {detail}",
+                    detail=str(exc),
+                ),
+                localized=True,
             ) from exc
+
+    def _request_auth_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        # 认证链路将 401/403 统一转为 JavdbAuthError，确保触发登录失败冷却。
+        try:
+            return self._request_raw(
+                method,
+                url,
+                data=data,
+                headers=headers,
+            )
+        except JavdbRequestError as exc:
+            if exc.status_code in (401, 403):
+                raise JavdbAuthError(f"HTTP {exc.status_code}") from exc
+            raise
 
     def _login(self) -> str:
         url = self._build_api_url(path=self.API_PATH_SESSIONS)
@@ -346,34 +427,140 @@ class JavdbClient:
             "password": self.password,
             **self._device_payload(),
         }
+        body = self._request_auth_raw(
+            "POST",
+            url,
+            data=payload,
+            headers={
+                "user-agent": "Dart/3.5 (dart:io)",
+                "Content-Type": "multipart/form-data",
+            },
+        )
+        token = _login_token(body)
+        if token:
+            return token
+        if not _captcha_required(body):
+            raise JavdbAuthError(_login_message(body))
+        return self._login_with_captcha()
+
+    def _login_with_captcha(self) -> str:
+        """按 App 新登录协议取图、本地识别并提交，识别失败时换图重试。"""
+        detail = ""
         try:
-            body = self._request_raw(
-                "POST",
-                url,
-                data=payload,
-                headers={
-                    "user-agent": "Dart/3.5 (dart:io)",
-                    "Content-Type": "multipart/form-data",
-                },
+            for _attempt in range(self.CAPTCHA_MAX_ATTEMPTS):
+                captcha_key, image = self._fetch_login_captcha()
+                try:
+                    captcha = self._captcha.recognize(image)
+                except CaptchaOcrError as exc:
+                    detail = self._format_captcha_error(exc)
+                    if exc.recoverable:
+                        continue
+                    raise JavdbAuthError(
+                        self.i18n.t(
+                            "errors.captcha_unavailable",
+                            default="JavDB captcha recognition is unavailable: {detail}",
+                            detail=detail,
+                        ),
+                        localized=True,
+                    ) from exc
+                body = self._request_auth_raw(
+                    "POST",
+                    self._build_api_url(
+                        path=self.API_PATH_SESSIONS,
+                        query_params=self._captcha_public_params(),
+                    ),
+                    data={
+                        "username": self.username,
+                        "password": self.password,
+                        "captcha_key": captcha_key,
+                        "captcha": captcha,
+                    },
+                    headers={"user-agent": "Dart/3.5 (dart:io)"},
+                )
+                token = _login_token(body)
+                if token:
+                    return token
+                detail = _login_message(body)
+                if not _invalid_captcha(body):
+                    raise JavdbAuthError(detail)
+        finally:
+            self._release_captcha_session()
+        raise JavdbAuthError(
+            self.i18n.t(
+                "errors.captcha_failed",
+                default=(
+                    "JavDB captcha recognition failed after {attempts} attempts: {detail}"
+                ),
+                attempts=self.CAPTCHA_MAX_ATTEMPTS,
+                detail=detail,
+            ),
+            localized=True,
+        )
+
+    def _fetch_login_captcha(self) -> tuple[str, bytes]:
+        body = self._request_auth_raw(
+            "POST",
+            self._build_api_url(
+                path=self.API_PATH_CAPTCHA,
+                query_params=self._captcha_public_params(),
+            ),
+            headers={"user-agent": "Dart/3.5 (dart:io)"},
+        )
+        if not isinstance(body, dict):
+            raise self._invalid_captcha_response("response is not a JSON object")
+        data = body.get("data")
+        if body.get("success") == 0 or not isinstance(data, dict):
+            detail = str(body.get("message") or body.get("action") or "missing data")
+            raise self._invalid_captcha_response(detail)
+        captcha_key = data.get("captcha_key")
+        image = data.get("image")
+        if not isinstance(captcha_key, str) or not captcha_key:
+            raise self._invalid_captcha_response("missing captcha_key")
+        if not isinstance(image, str) or not image:
+            raise self._invalid_captcha_response("missing image")
+        encoded = image.strip()
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1].strip()
+        encoded = "".join(encoded.split())
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (TypeError, ValueError) as exc:
+            raise self._invalid_captcha_response("invalid base64 image") from exc
+        if not raw:
+            raise self._invalid_captcha_response("empty image")
+        return captcha_key, raw
+
+    def _format_captcha_error(self, exc: CaptchaOcrError) -> str:
+        if not exc.code:
+            return str(exc)
+        return self.i18n.t(
+            f"errors.captcha.{exc.code}",
+            default=str(exc),
+            detail=exc.detail or "",
+        )
+
+    def _invalid_captcha_response(self, detail: str) -> JavdbAuthError:
+        return JavdbAuthError(
+            self.i18n.t(
+                "errors.captcha.response_invalid",
+                default="invalid captcha response ({detail})",
+                detail=detail,
             )
-        except JavdbRequestError as exc:
-            detail = str(exc)
-            if exc.status_code in (401, 403):
-                raise JavdbAuthError(detail) from exc
-            raise
-        token = (body.get("data") or {}).get("token") if isinstance(body, dict) else None
-        if not isinstance(token, str) or not token:
-            message = (
-                body.get("message") if isinstance(body, dict) else None
-            ) or "login response missing token"
-            raise JavdbAuthError(str(message))
-        return token
+        )
+
+    def _release_captcha_session(self) -> None:
+        close = getattr(self._captcha, "close", None)
+        if callable(close):
+            close()
+
+    def _captcha_public_params(self) -> dict[str, str]:
+        return {**self.CAPTCHA_DEVICE, "device_uuid": self._device_uuid()}
 
     def _device_payload(self) -> dict[str, str]:
-        device_uuid = str(
-            uuid.uuid5(self.DEVICE_UUID_NAMESPACE, self.username or "")
-        )
-        return {"device_uuid": device_uuid, **self.DEVICE}
+        return {"device_uuid": self._device_uuid(), **self.DEVICE}
+
+    def _device_uuid(self) -> str:
+        return str(uuid.uuid5(self.DEVICE_UUID_NAMESPACE, self.username or ""))
 
     def _base_headers(self) -> dict[str, str]:
         return {
