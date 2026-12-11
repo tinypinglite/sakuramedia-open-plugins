@@ -110,7 +110,7 @@ jobs:
           echo "No published backend image supports Host API $HOST_API_VERSION; verifying against tinypinglite/sakuramediabe@main"
           git clone --depth 1 https://github.com/tinypinglite/sakuramediabe.git backend-src
           python -m pip install --quiet uv
-          uv sync --project backend-src --frozen --no-dev --python "$(command -v python)"
+          uv sync --project backend-src --no-dev --python "$(command -v python)"
           host_api="$(PYTHONPATH="$PWD/backend-src" uv run --project backend-src --no-sync python -c 'from src.plugins.contracts import HOST_API_VERSION; print(HOST_API_VERSION)')"
           if [ "${host_api:-0}" -lt "$HOST_API_VERSION" ]; then
             echo "::error::后端 main 源码的 Host API ($host_api) 仍低于插件要求 ($HOST_API_VERSION)"
