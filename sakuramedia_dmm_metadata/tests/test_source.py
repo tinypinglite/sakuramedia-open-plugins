@@ -13,6 +13,7 @@ from sakuramedia_dmm_metadata.source import (
     DmmMetadataSource,
     canonical_code,
     guessed_cid,
+    guessed_cids,
     large_sample_url,
     matching_cids,
     parse_item,
@@ -28,6 +29,9 @@ DETAIL = json.loads(
 
 def test_code_helpers() -> None:
     assert guessed_cid("SSIS-001") == "ssis00001"
+    assert guessed_cids("SSIS-001") == ["ssis00001", "ssis001"]
+    assert guessed_cids("SIMM-729") == ["simm00729", "simm729"]
+    assert guessed_cids("HODV-21800") == ["hodv21800"]
     assert canonical_code("SSIS-001") == canonical_code("SSIS-1")
     assert guessed_cid("not-a-number") == ""
 
@@ -42,6 +46,12 @@ def test_matching_cids_accepts_any_digit_prefix() -> None:
     assert matching_cids("259LUXU-1", ["259luxu00001", "300luxu00001"]) == [
         "259luxu00001"
     ]
+    assert matching_cids("SIMM-729", ["simm729"]) == ["simm729"]
+    assert matching_cids("SCUTE-1400", ["scute1400"]) == ["scute1400"]
+    assert matching_cids("MAAN-900", ["h_1711maan00900", "h_1711maan00901"]) == [
+        "h_1711maan00900"
+    ]
+    assert matching_cids("ABF-001", ["rabf001"]) == []
 
 
 def test_large_sample_url() -> None:
@@ -56,6 +66,18 @@ def test_large_sample_url() -> None:
             "https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/idpc00033/idpc00033-12.jpg"
         )
         == "https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/idpc00033/idpc00033jp-12.jpg"
+    )
+    assert (
+        large_sample_url(
+            "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729js-001.jpg"
+        )
+        == "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg"
+    )
+    assert (
+        large_sample_url(
+            "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg"
+        )
+        == "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg"
     )
     assert (
         large_sample_url(
@@ -100,6 +122,48 @@ def test_parse_item_requires_cover() -> None:
     item = {**DETAIL, "packageImage": {}, "sampleImages": []}
     with pytest.raises(DmmError):
         parse_item(item, "SSIS-001", FakeI18n())
+
+
+def test_parse_item_handles_amateur_delivery_date_and_large_sample_urls() -> None:
+    item = {
+        **DETAIL,
+        "id": "simm729",
+        "floor": "AMATEUR",
+        "title": "ゆず",
+        "makerContentId": "SIMM-729",
+        "makerReleasedAt": None,
+        "deliveryStartDate": "2023-12-24T01:00:00Z",
+        "duration": 5196,
+        "actresses": [],
+        "packageImage": {
+            "largeUrl": None,
+            "mediumUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp.jpg",
+        },
+        "sampleImages": [
+            {
+                "imageUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729js-001.jpg",
+                "largeImageUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg",
+            },
+            {
+                "imageUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729js-002.jpg",
+            },
+        ],
+    }
+
+    parsed = parse_item(item, "SIMM-729", FakeI18n())
+    assert parsed.movie_number == "SIMM-729"
+    assert parsed.cid == "simm729"
+    assert parsed.release_date == date(2023, 12, 24)
+    assert parsed.duration_minutes == 87
+    assert (
+        parsed.cover_url
+        == "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp.jpg"
+    )
+    assert parsed.sample_urls == (
+        "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg",
+        "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-002.jpg",
+    )
+    assert parsed.source_url == "https://video.dmm.co.jp/amateur/content/?id=simm729"
 
 
 def _source(tmp_path: Path, handler) -> DmmMetadataSource:
@@ -180,6 +244,85 @@ def test_fetch_movie_resolves_one_digit_prefix_cid_via_search(
     assert metadata is not None
     assert metadata.source_id == "1fns00280"
     assert metadata.movie_number == "FNS-280"
+
+
+def test_fetch_metadata_resolves_amateur_cid_without_search(tmp_path: Path) -> None:
+    seen_variables: list[dict] = []
+    amateur_detail = {
+        **DETAIL,
+        "id": "simm729",
+        "floor": "AMATEUR",
+        "title": "ゆず",
+        "makerContentId": "SIMM-729",
+        "makerReleasedAt": None,
+        "deliveryStartDate": "2023-12-24T01:00:00Z",
+        "duration": 5196,
+        "packageImage": {
+            "largeUrl": None,
+            "mediumUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp.jpg",
+        },
+        "sampleImages": [
+            {
+                "imageUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729js-001.jpg",
+                "largeImageUrl": "https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg",
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        variables = json.loads(request.content)["variables"]
+        seen_variables.append(variables)
+        if variables.get("id") == "simm729":
+            return httpx.Response(200, json={"data": {"ppvContent": amateur_detail}})
+        return httpx.Response(200, json={"data": {"ppvContent": None}})
+
+    draft = _source(tmp_path, handler).fetch_metadata("SIMM-729")
+    assert draft is not None
+    assert draft.movie_number == "SIMM-729"
+    assert draft.source_id == "simm729"
+    assert draft.release_date == date(2023, 12, 24)
+    assert draft.source_url == "https://video.dmm.co.jp/amateur/content/?id=simm729"
+    assert draft.plot_images == [
+        PluginImageRef(
+            url="https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/simm729/simm729jp-001.jpg",
+            referer="https://video.dmm.co.jp/",
+        )
+    ]
+    assert seen_variables == [{"id": "simm00729"}, {"id": "simm729"}]
+
+
+def test_fetch_metadata_resolves_letter_underscore_prefix_cid_via_search(
+    tmp_path: Path,
+) -> None:
+    detail = {
+        **DETAIL,
+        "id": "h_1711maan00900",
+        "floor": "AV",
+        "makerContentId": "MAAN-900",
+        "sampleImages": [],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        variables = json.loads(request.content)["variables"]
+        if "queryWord" in variables:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "legacySearchPPV": {
+                            "result": {"contents": [{"id": "h_1711maan00900"}]}
+                        }
+                    }
+                },
+            )
+        if variables.get("id") == "h_1711maan00900":
+            return httpx.Response(200, json={"data": {"ppvContent": detail}})
+        return httpx.Response(200, json={"data": {"ppvContent": None}})
+
+    draft = _source(tmp_path, handler).fetch_metadata("MAAN-900")
+    assert draft is not None
+    assert draft.source_id == "h_1711maan00900"
+    assert draft.movie_number == "MAAN-900"
 
 
 def test_fetch_metadata_returns_draft_without_downloading_images(

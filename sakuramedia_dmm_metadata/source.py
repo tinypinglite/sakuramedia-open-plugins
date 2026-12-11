@@ -24,6 +24,7 @@ from .rate_limit import RateLimiter
 BASE_URL = "https://api.video.dmm.co.jp"
 GRAPHQL_PATH = "/graphql"
 CONTENT_PAGE = "https://video.dmm.co.jp/av/content/?id={cid}"
+AMATEUR_CONTENT_PAGE = "https://video.dmm.co.jp/amateur/content/?id={cid}"
 _IMAGE_REFERER = "https://video.dmm.co.jp/"
 _IMAGE_HEADERS = {
     "User-Agent": (
@@ -33,11 +34,11 @@ _IMAGE_HEADERS = {
     ),
 }
 DETAIL_QUERY = (
-    "query PeachContent($id: ID!) { ppvContent(id: $id) { id title description"
-    " makerContentId makerReleasedAt duration maker { id name } label { id name }"
-    " series { id name } actresses { id name } directors { id name }"
+    "query PeachContent($id: ID!) { ppvContent(id: $id) { id floor title description"
+    " makerContentId makerReleasedAt deliveryStartDate duration maker { id name }"
+    " label { id name } series { id name } actresses { id name } directors { id name }"
     " genres { id name } packageImage { largeUrl mediumUrl }"
-    " sampleImages { imageUrl } } }"
+    " sampleImages { imageUrl largeImageUrl } } }"
 )
 SEARCH_QUERY = (
     "query PeachSearch($limit: Int!, $sort: ContentSearchPPVSort!, $queryWord: String)"
@@ -47,7 +48,7 @@ SEARCH_QUERY = (
 SEARCH_LIMIT = 30
 JST = timezone(timedelta(hours=9))
 _CODE = re.compile(r"^(\d{3})?([A-Z]{2,8})-?(\d{1,5})([A-Z]{0,2})$")
-_CID = re.compile(r"^(?:\d+)?([a-z]+)(\d{5})([a-z]*)$", re.I)
+_CID = re.compile(r"^(?:(?:[a-z]+_)?\d+)?([a-z]+)(\d{1,5})([a-z]*)$", re.I)
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _SAMPLE_IMAGE_NAME = re.compile(
     r"^(?P<stem>.+)-(?P<index>\d+)\.(?P<suffix>jpe?g|png|webp|gif)$",
@@ -109,12 +110,25 @@ def code_parts(value: str) -> tuple[str, str, str, str] | None:
     )
 
 
-def guessed_cid(value: str) -> str:
+def guessed_cids(value: str) -> list[str]:
     parts = code_parts(value)
     if parts is None:
-        return ""
+        return []
     prefix, letters, number, suffix = parts
-    return f"{prefix}{letters.lower()}{int(number):05d}{suffix.lower()}"
+    num = int(number)
+    return list(
+        dict.fromkeys(
+            (
+                f"{prefix}{letters.lower()}{num:05d}{suffix.lower()}",
+                f"{prefix}{letters.lower()}{num:03d}{suffix.lower()}",
+            )
+        )
+    )
+
+
+def guessed_cid(value: str) -> str:
+    cids = guessed_cids(value)
+    return cids[0] if cids else ""
 
 
 def matching_cids(value: str, cids) -> list[str]:
@@ -188,6 +202,12 @@ def _suffix(url: str) -> str:
     return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
 
 
+def content_page_url(cid: str, floor: object = None) -> str:
+    if str(floor or "").strip().upper() == "AMATEUR":
+        return AMATEUR_CONTENT_PAGE.format(cid=cid)
+    return CONTENT_PAGE.format(cid=cid)
+
+
 def large_sample_url(url: str) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -200,6 +220,8 @@ def large_sample_url(url: str) -> str:
     stem = matched.group("stem")
     if stem.lower().endswith("jp"):
         return url
+    if stem.lower().endswith("js"):
+        stem = stem[:-2]
     name = f"{stem}jp-{matched.group('index')}.{matched.group('suffix')}"
     return urlunsplit(
         (
@@ -212,6 +234,16 @@ def large_sample_url(url: str) -> str:
     )
 
 
+def _sample_url(row: object) -> str:
+    if not isinstance(row, dict):
+        return ""
+    large_url = str(row.get("largeImageUrl") or "").strip()
+    if large_url:
+        return large_url
+    image_url = str(row.get("imageUrl") or "").strip()
+    return large_sample_url(image_url) if image_url else ""
+
+
 def parse_item(item: dict, requested: str, i18n: Translator) -> ParsedMovie:
     cid = str(item.get("id") or "").strip()
     movie_number = str(item.get("makerContentId") or requested).strip()
@@ -220,7 +252,9 @@ def parse_item(item: dict, requested: str, i18n: Translator) -> ParsedMovie:
         raise DmmError(
             i18n.t("errors.invalid_response", default="DMM / FANZA returned invalid data")
         )
-    release = parse_release_date(item.get("makerReleasedAt"))
+    release = parse_release_date(item.get("makerReleasedAt")) or parse_release_date(
+        item.get("deliveryStartDate")
+    )
     duration = parse_duration(item.get("duration"))
     if release is None or duration <= 0:
         raise DmmError(
@@ -231,9 +265,9 @@ def parse_item(item: dict, requested: str, i18n: Translator) -> ParsedMovie:
         )
     package = item.get("packageImage") if isinstance(item.get("packageImage"), dict) else {}
     samples = tuple(
-        str(row.get("imageUrl") or "").strip()
+        url
         for row in item.get("sampleImages") or []
-        if isinstance(row, dict) and str(row.get("imageUrl") or "").strip()
+        if (url := _sample_url(row))
     )
     cover = str(package.get("largeUrl") or package.get("mediumUrl") or "").strip()
     if not cover and samples:
@@ -261,10 +295,8 @@ def parse_item(item: dict, requested: str, i18n: Translator) -> ParsedMovie:
         actors=actors,
         tags=_names(item.get("genres")),
         cover_url=cover,
-        sample_urls=tuple(
-            large_sample_url(url) for url in samples if url != cover
-        ),
-        source_url=CONTENT_PAGE.format(cid=cid),
+        sample_urls=tuple(url for url in samples if url != cover),
+        source_url=content_page_url(cid, item.get("floor")),
     )
 
 
@@ -360,9 +392,18 @@ class DmmMetadataSource:
         requested = (movie_number or "").strip()
         if not requested or code_parts(requested) is None:
             return None
-        item = self._identified(requested, guessed_cid(requested))
+        item: dict | None = None
+        tried: set[str] = set()
+        for cid in guessed_cids(requested):
+            tried.add(cid)
+            item = self._identified(requested, cid)
+            if item is not None:
+                break
         if item is None:
             for cid in self._search(requested):
+                if cid in tried:
+                    continue
+                tried.add(cid)
                 item = self._identified(requested, cid)
                 if item is not None:
                     break
