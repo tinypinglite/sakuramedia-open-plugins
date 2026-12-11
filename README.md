@@ -20,6 +20,9 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 | JavLibrary | `sakuramedia_javlibrary_metadata` | 按番号从 JavLibrary 镜像站提供影片元数据、互动数与评论。[说明](sakuramedia_javlibrary_metadata/README.md) |
 | FC2 | `sakuramedia_fc2_metadata` | 按商品号从 FC2 官方商品页提供影片元数据（含日文简介、封面与剧情样张）。[说明](sakuramedia_fc2_metadata/README.md) |
 | FC2CMADB | `sakuramedia_fc2cmadb_metadata` | 按商品号从 FC2CMADB 镜像提供影片元数据（含演员信息与封面）。[说明](sakuramedia_fc2cmadb_metadata/README.md) |
+| FC2DB | `sakuramedia_fc2db_metadata` | 按商品号从 FC2DB 提供 FC2 影片元数据（含女优、卖家与标签）。[说明](sakuramedia_fc2db_metadata/README.md) |
+| JAV321 | `sakuramedia_jav321_metadata` | 按番号从 JAV321 提供影片元数据（支持 DMM、MGS 素人与部分无码作品，含剧照与老片简介）。[说明](sakuramedia_jav321_metadata/README.md) |
+| BestJavPorn | `sakuramedia_bestjavporn_metadata` | 按番号从 BestJavPorn 日文页提供全品类兜底影片元数据（含常规、无码与 FC2）。[说明](sakuramedia_bestjavporn_metadata/README.md) |
 
 ## 安装
 

@@ -1,0 +1,9 @@
+{
+  "manifest.display_name": "FC2DB",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 2 seconds",
+  "errors.invalid_response": "FC2DB returned data that could not be recognized",
+  "errors.missing_required_fields": "The FC2DB page is missing the release date, duration, or cover",
+  "errors.verification_required": "FC2DB triggered age or browser verification; this lookup was not performed"
+}
