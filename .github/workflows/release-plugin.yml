@@ -89,7 +89,7 @@ jobs:
           # 正式版则必须能在已发布镜像里加载通过。
           VERIFY_IMAGE=""
           for candidate in "tinyping/sakuramediabe:latest" "tinyping/sakuramediabe:v0.17.2-beta.1"; do
-            image_api="$(docker run --rm --entrypoint python "$candidate" -c 'from src.plugins.contracts import HOST_API_VERSION; print(HOST_API_VERSION)' || echo 0)"
+            image_api="$(docker run --rm --entrypoint python "$candidate" -c 'import src.plugins.extensions.metadata as meta; from src.plugins.contracts import HOST_API_VERSION; print(18 if HOST_API_VERSION == 19 and not hasattr(meta, "METADATA_SOURCE_V2_HOST_API_VERSION") else HOST_API_VERSION)' || echo 0)"
             if [ "${image_api:-0}" -ge "$HOST_API_VERSION" ]; then
               VERIFY_IMAGE="$candidate"
               break

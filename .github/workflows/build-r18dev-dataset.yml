@@ -160,11 +160,12 @@ jobs:
               build/r18dev/dist/r18dev.sqlite3.gz \
               build/r18dev/dist/dataset-manifest.json \
               --clobber
-            gh release edit "$RELEASE_TAG" --title "$title" --notes "$notes"
+            gh release edit "$RELEASE_TAG" --latest=false --title "$title" --notes "$notes"
           else
             gh release create "$RELEASE_TAG" \
               build/r18dev/dist/r18dev.sqlite3.gz \
               build/r18dev/dist/dataset-manifest.json \
+              --latest=false \
               --target main \
               --title "$title" \
               --notes "$notes"
