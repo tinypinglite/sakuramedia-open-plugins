@@ -5,10 +5,10 @@
     "zh-CN": "R18.dev",
     "en": "R18.dev"
   },
-  "description": "基于 R18.dev 每周离线精简数据集提供本地毫秒级影片元数据查询（含 DMM/FANZA 历史归档与日英双语，支持定时同步）。",
+  "description": "基于 R18.dev 每周离线精简数据集提供本地毫秒级影片元数据查询与订阅演员影片列表同步（含 DMM/FANZA 历史归档与日英双语，支持定时同步）。",
   "description_i18n": {
-    "zh-CN": "基于 R18.dev 每周离线精简数据集提供本地毫秒级影片元数据查询（含 DMM/FANZA 历史归档与日英双语，支持定时同步）。",
-    "en": "Provides fast local movie metadata lookup from R18.dev weekly offline snapshots with bilingual Japanese/English fields and scheduled dataset sync."
+    "zh-CN": "基于 R18.dev 每周离线精简数据集提供本地毫秒级影片元数据查询与订阅演员影片列表同步（含 DMM/FANZA 历史归档与日英双语，支持定时同步）。",
+    "en": "Provides fast local movie metadata lookup and subscribed-actor movie list sync from R18.dev weekly offline snapshots with bilingual Japanese/English fields and scheduled dataset sync."
   },
   "version": "0.1.0-beta.3",
   "host_api_version": 20,

@@ -34,6 +34,7 @@ def test_registration_declares_metadata_source_and_sync_job(tmp_path: Path) -> N
     assert callable(source.fetch_movie)
     assert callable(source.fetch_metadata)
     assert callable(source.download_image)
+    assert callable(source.fetch_actor_movies)
     assert source.supported_number_kinds == ("standard",)
     assert source.provided_fields == ALL_METADATA_FIELDS - frozenset({"summary"})
 

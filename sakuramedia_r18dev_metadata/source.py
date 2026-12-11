@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -24,6 +24,9 @@ from src.plugins import (
 )
 
 from .dataset import dataset_db_path
+
+if TYPE_CHECKING:
+    from .actor_sync import R18DevActorIndex
 
 SITE_DETAIL_URL = "https://r18.dev/videos/vod/movies/detail/-/id={content_id}/"
 DMM_IMAGE_BASE_URL = "https://pics.dmm.co.jp/"
@@ -374,11 +377,13 @@ class R18DevMetadataSource:
         timeout_seconds: float,
         i18n: Translator,
         language: str = AUTO_LANGUAGE,
+        actor_index: R18DevActorIndex | None = None,
         client: httpx.Client | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.i18n = i18n
         self.language = language
+        self.actor_index = actor_index
         self.client = client or httpx.Client(
             timeout=timeout_seconds,
             follow_redirects=True,
@@ -462,6 +467,21 @@ class R18DevMetadataSource:
             ).fetchall()
             if raw[2] is None or raw[2] in allowed_keys
         ]
+        if not rows and self.actor_index is not None and dvd_keys:
+            # 2026-02 起上游无 dvd_id 的带渠道前缀新片（如 118abf406 / 1start00677）
+            # 在派生索引就绪时通过推导番号反查 content_id，形成与演员同步的闭环。
+            derived_cids = self.actor_index.lookup_derived_content_ids(dvd_keys)
+            if derived_cids:
+                d_placeholders = ",".join("?" for _ in derived_cids)
+                rows = [
+                    _VideoRow(*raw)
+                    for raw in conn.execute(
+                        f"{select_sql} WHERE content_id IN ({d_placeholders})",
+                        derived_cids,
+                    ).fetchall()
+                    if raw[2] is None or raw[2] in allowed_keys
+                ]
+                cids = derived_cids
         if not rows:
             return None
         rows.sort(
