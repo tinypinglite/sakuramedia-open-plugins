@@ -163,6 +163,7 @@ class Cloud115MediaProviderBundle:
     library_config_fields = LIBRARY_CONFIG_FIELDS
     library_login = LIBRARY_LOGIN
     supports_external_scan = True
+    supports_external_scan_sidecars = False
     external_scan_config_fields = ()
     playback_deliveries = ("redirect", "proxy")
     merged_playback_format = "mp4"
@@ -250,11 +251,20 @@ class Cloud115MediaProviderBundle:
             )
             if not isinstance(device_cookie, str) or not device_cookie:
                 raise _error("prepare_library", "authentication_failed", "115 存储连接未登录")
+            previous_lib = (
+                previous.effective_library_config
+                if previous is not None and isinstance(previous.effective_library_config, dict)
+                else {}
+            )
             media_root_path = _normalise_directory_path(
-                submitted_config.get("media_root_path")
+                submitted_config.get(
+                    "media_root_path", previous_lib.get("media_root_path")
+                )
             )
             downloads_root_path = _normalise_directory_path(
-                submitted_config.get("downloads_root_path")
+                submitted_config.get(
+                    "downloads_root_path", previous_lib.get("downloads_root_path")
+                )
             )
 
             async def _resolve_dirs() -> tuple[str, str]:

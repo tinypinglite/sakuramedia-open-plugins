@@ -24,7 +24,6 @@ from src.plugins.provider_protocol import (
     ConnectionHandle,
     ContentHashKind,
     ExternalScanEntry,
-    ExternalScanEntryKind,
     ImportFile,
     ImportFileContent,
     ImportPlacement,
@@ -66,6 +65,7 @@ from .exceptions import (
     Cloud115Error,
     Cloud115NotFoundError,
     Cloud115RequestError,
+    Cloud115RiskControlError,
     Cloud115VideoUnavailableError,
     safe_error_message,
 )
@@ -126,21 +126,6 @@ _VIDEO_SUFFIXES = frozenset(
         ".wmv",
     }
 )
-_SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub"})
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
-
-
-def _classify_scan_kind(entry: Cloud115Entry) -> ExternalScanEntryKind:
-    if entry.is_video or _is_video(entry.name):
-        return "video"
-    suffix = PurePosixPath(entry.name).suffix.lower()
-    if suffix in _SUBTITLE_SUFFIXES:
-        return "subtitle"
-    if suffix == ".nfo":
-        return "nfo"
-    if suffix in _IMAGE_SUFFIXES:
-        return "image"
-    return "other"
 
 
 class Cloud115ConnectionOperations:
@@ -377,7 +362,7 @@ class Cloud115StorageProvider:
                     raise _error(op, "invalid_config", "扫描目录不能相互嵌套")
             cids.append(cid)
             ancestors_by_cid[cid] = anc
-            parts = [name for _aid, name in info.ancestors if name]
+            parts = [name for aid, name in info.ancestors if name and str(aid) != "0"]
             if info.name:
                 parts.append(info.name)
             display_path = "/" + "/".join(parts) if parts else spec.display_path
@@ -413,34 +398,31 @@ class Cloud115StorageProvider:
     ) -> tuple[ExternalScanEntry, ...]:
         op = "scan_external_root"
         cid = _directory_ref(root_ref, operation=op)
+        if cid == "0":
+            raise _error(op, "invalid_config", "115 扫描目录无效")
         try:
-            raw_files = run_sync(self._scan_dir(cid, progress_callback))
+            raw_entries = run_sync(
+                self._scan_dir_entries(cid, progress_callback, video_only=True)
+            )
         except Cloud115Error as exc:
             raise _cloud_error(op, exc) from exc
-        entries: list[ExternalScanEntry] = []
-        for item in raw_files:
-            cloud_entry = _entry_ref(item.source_ref, operation=op)
-            kind = _classify_scan_kind(cloud_entry)
-            if kind == "other":
-                continue
-            modified_at = (
-                datetime.fromtimestamp(cloud_entry.modified_at, tz=timezone.utc)
-                if cloud_entry.modified_at > 0
-                else None
+        return tuple(
+            ExternalScanEntry(
+                source_ref=_entry_source_ref(cloud_entry),
+                relative_path=relative_path,
+                name=cloud_entry.name,
+                kind="video",
+                size_bytes=cloud_entry.size_bytes,
+                modified_at=(
+                    datetime.fromtimestamp(cloud_entry.modified_at, tz=timezone.utc)
+                    if cloud_entry.modified_at > 0
+                    else None
+                ),
+                external_file_id=cloud_entry.entry_id,
+                content_sha1=_valid_source_hash(cloud_entry.sha1, 40),
             )
-            entries.append(
-                ExternalScanEntry(
-                    source_ref=dict(item.source_ref),
-                    relative_path=item.relative_path,
-                    name=item.name,
-                    kind=kind,
-                    size_bytes=item.size_bytes,
-                    modified_at=modified_at,
-                    external_file_id=cloud_entry.entry_id,
-                    content_sha1=_valid_source_hash(cloud_entry.sha1, 40),
-                )
-            )
-        return tuple(entries)
+            for cloud_entry, relative_path in raw_entries
+        )
 
     def index_external_media(
         self, *, entry: ExternalScanEntry, probe_metadata: bool = True
@@ -454,7 +436,9 @@ class Cloud115StorageProvider:
         if probe_metadata:
             try:
                 async def probe():
-                    async with Cloud115Client(self._device_cookie) as client:
+                    async with Cloud115Client(
+                        self._device_cookie, batch_pacing=True
+                    ) as client:
                         return await self._probe_import_video_info(client, cloud_entry)
 
                 probed_info = run_sync(probe())
@@ -466,6 +450,8 @@ class Cloud115StorageProvider:
                         if isinstance(raw_duration, (int, float)) and raw_duration > 0:
                             duration = int(raw_duration)
                     resolution = _metadata_resolution(probed_info)
+            except (Cloud115AuthError, Cloud115RiskControlError) as exc:
+                raise _cloud_error(op, exc) from exc
             except Exception as exc:
                 logger.warning(
                     "115 external media probe deferred fid={} detail={}",
@@ -483,28 +469,8 @@ class Cloud115StorageProvider:
         )
 
     def read_sidecar_bytes(self, *, source_ref: JsonObject, max_bytes: int) -> bytes:
-        op = "read_sidecar_bytes"
-        entry = _entry_ref(source_ref, operation=op)
-        if entry.is_dir:
-            raise _error(op, "source_not_found", "115 侧车文件不存在")
-        if entry.size_bytes > max_bytes:
-            raise _error(op, "unsupported", "115 侧车文件超过大小上限")
-
-        async def read() -> bytes:
-            async with Cloud115Client(self._device_cookie) as client:
-                return await client.download_bytes(
-                    entry.pickcode,
-                    user_agent=_BROWSER_USER_AGENT,
-                    max_bytes=max_bytes,
-                )
-
-        try:
-            data = run_sync(read())
-        except Cloud115Error as exc:
-            raise _cloud_error(op, exc) from exc
-        if len(data) > max_bytes:
-            raise _error(op, "unsupported", "115 侧车文件超过大小上限")
-        return data
+        del source_ref, max_bytes
+        raise _error("read_sidecar_bytes", "unsupported", "115 外部扫描不支持读取侧车文件")
 
     def browse(
         self, *, parent_ref: JsonObject | None, cursor: str | None, limit: int
@@ -772,6 +738,92 @@ class Cloud115StorageProvider:
     async def _scan_dir(
         self, root_cid: str, progress_callback: ScanProgressCallback | None = None,
     ) -> list[ImportFile]:
+        entries = await self._scan_dir_entries(root_cid, progress_callback)
+        return [
+            self._import_file(entry, relative_path=relative_path)
+            for entry, relative_path in entries
+        ]
+
+    async def _resolve_relative_dirs_via_downfolders(
+        self,
+        client: Cloud115Client,
+        *,
+        root_cid: str,
+        pending_parent_ids: set[str],
+        relative_dirs: dict[str, tuple[str, ...]],
+        on_progress: Callable[[str], None],
+    ) -> int:
+        if (
+            root_cid == "0"
+            or not callable(getattr(client, "file_by_id", None))
+            or not callable(getattr(client, "iter_download_nodes", None))
+        ):
+            return 0
+        try:
+            on_progress("正在读取目录树简表")
+            root = await client.file_by_id(root_cid)
+            if not root.is_dir or root.entry_id != root_cid or not root.pickcode:
+                return 0
+            nodes: dict[str, tuple[str, str]] = {}
+
+            def _node_progress(payload: dict[str, Any]) -> None:
+                detail = str(payload.get("detail") or payload.get("text") or "")
+                if detail:
+                    on_progress(detail)
+
+            async for row in client.iter_download_nodes(
+                root.pickcode, directories=True, progress=_node_progress
+            ):
+                cid = str(row["fid"])
+                parent_id = str(row["pid"])
+                name = str(row["fn"])
+                if cid == root_cid or cid in nodes:
+                    raise Cloud115Error("115 目录简表包含根目录或重复目录")
+                nodes[cid] = (parent_id, name)
+        except (Cloud115AuthError, Cloud115RiskControlError, Cloud115NotFoundError):
+            raise
+        except Cloud115Error as exc:
+            logger.warning(
+                "115 目录简表拉取失败，回退逐目录解析 library_id={} cid={} error_type={} reason={}",
+                self.library.library_id,
+                root_cid,
+                type(exc).__name__,
+                safe_error_message(exc),
+            )
+            return 0
+
+        resolved_count = 0
+        for cid in list(pending_parent_ids):
+            if cid in relative_dirs:
+                pending_parent_ids.discard(cid)
+                resolved_count += 1
+                continue
+            chain: list[str] = []
+            visiting: set[str] = set()
+            cursor = cid
+            while cursor not in relative_dirs:
+                if cursor not in nodes or cursor in visiting:
+                    chain.clear()
+                    break
+                visiting.add(cursor)
+                chain.append(cursor)
+                cursor = nodes[cursor][0]
+            if not chain:
+                continue
+            for child_cid in reversed(chain):
+                parent_id, name = nodes[child_cid]
+                relative_dirs[child_cid] = (*relative_dirs[parent_id], name)
+            pending_parent_ids.discard(cid)
+            resolved_count += 1
+        return resolved_count
+
+    async def _scan_dir_entries(
+        self,
+        root_cid: str,
+        progress_callback: ScanProgressCallback | None = None,
+        *,
+        video_only: bool = False,
+    ) -> list[tuple[Cloud115Entry, str]]:
         last_report = last_log = float("-inf")
         stage = "扫描文件"
         current = total = 0
@@ -806,6 +858,12 @@ class Cloud115StorageProvider:
             source_entries = [entry async for entry in client.iter_files_recursive(root_cid)]
             current = total = len(source_entries)
             report(force=True, action="完成")
+            if video_only:
+                source_entries = [
+                    entry
+                    for entry in source_entries
+                    if entry.is_video or _is_video(entry.name)
+                ]
             logger.info("115 导入源文件枚举完成，开始解析相对路径 library_id={} cid={} files={}",
                         self.library.library_id, root_cid, len(source_entries))
             relative_dirs: dict[str, tuple[str, ...]] = {root_cid: ()}
@@ -817,6 +875,15 @@ class Cloud115StorageProvider:
             stage = "解析目录路径"
             current, total = 0, len(pending_parent_ids)
             report(force=True)
+            if pending_parent_ids:
+                current += await self._resolve_relative_dirs_via_downfolders(
+                    client,
+                    root_cid=root_cid,
+                    pending_parent_ids=pending_parent_ids,
+                    relative_dirs=relative_dirs,
+                    on_progress=lambda action: report(action=action),
+                )
+                report()
             offset = 0
             while pending_parent_ids:
                 report(action="等待 115 目录列表响应")
@@ -831,6 +898,8 @@ class Cloud115StorageProvider:
                 if not entries or offset >= page_total:
                     break
             for parent_cid in sorted(pending_parent_ids):
+                if parent_cid in relative_dirs:
+                    continue
                 report(action="等待 115 目录详情响应")
                 directory = await client.directory_info(parent_cid)
                 parts: list[str] = []
@@ -838,6 +907,10 @@ class Cloud115StorageProvider:
                 for ancestor_cid, ancestor_name in directory.ancestors:
                     if found_root:
                         parts.append(ancestor_name)
+                        if ancestor_cid and ancestor_cid not in relative_dirs:
+                            relative_dirs[ancestor_cid] = tuple(parts)
+                            if ancestor_cid in pending_parent_ids:
+                                current += 1
                     elif ancestor_cid == root_cid:
                         found_root = True
                 if not found_root:
@@ -846,15 +919,12 @@ class Cloud115StorageProvider:
                 current += 1
                 report()
             report(force=True, action="完成")
-            files = [
-                self._import_file(
-                    entry,
-                    relative_path="/".join((*relative_dirs[entry.parent_id], entry.name)),
-                )
+            resolved = [
+                (entry, "/".join((*relative_dirs.get(entry.parent_id, ()), entry.name)))
                 for entry in source_entries
             ]
-        files.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
-        return files
+        resolved.sort(key=lambda item: (item[1].casefold(), item[1]))
+        return resolved
 
     def read_import_file(self, *, source: ImportFile) -> ImportFileContent:
         entry = _entry_ref(source.source_ref, operation="read_import_file")
