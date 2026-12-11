@@ -87,6 +87,7 @@ class LocalMediaProviderBundle(TranslatedErrors):
     managed_library_config_fields = LIBRARY_CONFIG_FIELDS
     library_config_fields = LIBRARY_CONFIG_FIELDS
     supports_external_scan = True
+    supports_external_scan_sidecars = True
     external_scan_config_fields = ()
     playback_deliveries = ("proxy",)
     merged_playback_format = "mp4"
@@ -137,18 +138,31 @@ class LocalMediaProviderBundle(TranslatedErrors):
         connection: ConnectionHandle | None = None,
         library_mode: LibraryMode | None = None,
     ) -> PreparedLibrary | PreparedLibraryConfig:
-        del previous
         if not isinstance(submitted_config, dict):
             raise self._error("prepare_library", "invalid_config", "storage.error.invalid_config")
         if library_mode == "external_scan":
             return PreparedLibraryConfig(library_config=dict(submitted_config))
-        if set(submitted_config) != _ALLOWED_LIBRARY_CONFIG_KEYS:
+        unknown = set(submitted_config) - _ALLOWED_LIBRARY_CONFIG_KEYS
+        if unknown:
+            raise self._error(
+                "prepare_library", "invalid_config", "storage.error.invalid_config_fields"
+            )
+        previous_config = (
+            previous.effective_library_config
+            if previous is not None and isinstance(previous.effective_library_config, dict)
+            else {}
+        )
+        raw_media = submitted_config.get("media_root_path", previous_config.get("media_root_path"))
+        raw_manual = submitted_config.get(
+            "manual_import_root_path", previous_config.get("manual_import_root_path")
+        )
+        if not raw_media or not raw_manual:
             raise self._error(
                 "prepare_library", "invalid_config", "storage.error.invalid_config_fields"
             )
         try:
-            media_root = normalize_root_path(submitted_config["media_root_path"])
-            manual_root = normalize_root_path(submitted_config["manual_import_root_path"])
+            media_root = normalize_root_path(raw_media)
+            manual_root = normalize_root_path(raw_manual)
             if connection is not None:
                 raw_allowed = (connection.connection_config or {}).get("allowed_root_path")
                 if isinstance(raw_allowed, str) and raw_allowed.strip():

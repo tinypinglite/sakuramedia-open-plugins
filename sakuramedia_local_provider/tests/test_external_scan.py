@@ -34,6 +34,7 @@ def test_local_connection_ops_and_external_scan_lifecycle(tmp_path):
     (ea / "thumb.jpg").write_bytes(b"skip")
 
     bundle = LocalMediaProviderBundle(data_dir=tmp_path / "data")
+    assert bundle.supports_external_scan_sidecars is True
     prepared_conn = bundle.prepare_connection(
         submitted_config={"allowed_root_path": str(allowed)}, previous=None
     )

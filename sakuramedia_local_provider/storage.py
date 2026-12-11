@@ -128,6 +128,8 @@ def _is_video(name: str) -> bool:
 
 
 def _classify_scan_kind(name: str) -> ExternalScanEntryKind:
+    if name.startswith("._"):
+        return "other"
     suffix = Path(name).suffix.lower()
     if suffix in _VIDEO_SUFFIXES:
         return "video"
@@ -454,6 +456,8 @@ class LocalStorageProvider(TranslatedErrors):
         normalized: list[ScanRootSpec] = []
         for spec in scan_roots:
             target = self._resolve_external_root(spec.root_ref, operation=op)
+            if target == target.parent:
+                raise self._error(op, "invalid_config", "storage.error.invalid_library_path")
             if not target.is_dir():
                 raise self._error(op, "source_not_found", "storage.error.invalid_library_path")
             for existing in resolved_paths:
@@ -503,6 +507,7 @@ class LocalStorageProvider(TranslatedErrors):
             if (
                 current.name in _SKIPPED_SYSTEM_DIR_NAMES
                 or current.name.startswith(".Trash")
+                or (current.parent == Path("/") and current.name in _SKIPPED_ROOT_PSEUDO_DIRS)
             ):
                 continue
             try:
@@ -610,10 +615,29 @@ class LocalStorageProvider(TranslatedErrors):
     # 空间查询与有效性对账
     # ------------------------------------------------------------------
 
-    def get_space_usage(self) -> StorageSpaceUsage:
+    def get_space_usage(self) -> StorageSpaceUsage | None:
+        target: Path | None = self.media_root
+        if self.library_mode == "external_scan" and self.allowed_root is None:
+            target = None
+            raw_roots = (self.library.effective_library_config or {}).get("scan_roots")
+            if isinstance(raw_roots, list):
+                for item in raw_roots:
+                    if not isinstance(item, dict):
+                        continue
+                    root_ref = item.get("root_ref")
+                    if isinstance(root_ref, dict) and isinstance(root_ref.get("path"), str):
+                        try:
+                            candidate = normalize_root_path(root_ref["path"])
+                            if candidate.exists():
+                                target = candidate
+                                break
+                        except (ValueError, OSError):
+                            continue
+            if target is None:
+                return None
         try:
-            reject_symlink_components(self.media_root)
-            usage = shutil.disk_usage(self.media_root)
+            reject_symlink_components(target)
+            usage = shutil.disk_usage(target)
         except (OSError, ValueError) as exc:
             raise self._error(
                 "get_space_usage", "unavailable", "storage.error.space_usage_failed", retryable=True
