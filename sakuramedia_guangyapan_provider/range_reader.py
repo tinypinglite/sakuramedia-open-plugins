@@ -35,6 +35,7 @@ class GuangyapanRangeReader:
         url: str = "",
         file_size_bytes: int,
         chunk_size: int = 2 * 1024 * 1024,
+        max_sequential_chunk_size: int = 1024 * 1024,
         max_fetched_bytes: int | None = None,
         retry_delays: tuple[float, ...] = _DEFAULT_RETRY_DELAYS,
         url_expires_at: float = 0.0,
@@ -48,12 +49,15 @@ class GuangyapanRangeReader:
         self._url_expires_at = url_expires_at
         self._file_size = file_size_bytes
         self._chunk_size = max(64 * 1024, chunk_size)
+        self._max_sequential_chunk_size = max(self._chunk_size, max_sequential_chunk_size)
         self._max_fetched_bytes = max_fetched_bytes
         self._retry_delays = retry_delays
         self._client = httpx.Client(timeout=httpx.Timeout(120.0, connect=15.0), trust_env=False, follow_redirects=True)
         self._position = 0
         self._buffer = b""
         self._buffer_start = 0
+        self._last_fetch_end = -1
+        self._sequential_streak = 0
         self.fetched_bytes = 0
 
     # ---------------------------------------------------------------- 文件接口
@@ -100,6 +104,18 @@ class GuangyapanRangeReader:
                 continue
             self._fetch(self._position, size)
         return bytes(output)
+
+    def read_range(self, start: int, length: int) -> bytes:
+        """按精确字节区间拉取（不按 chunk_size 放大，也不污染顺序读缓冲）。"""
+        if start < 0 or length < 0:
+            raise ValueError("range reader 区间参数无效")
+        if length == 0 or start >= self._file_size:
+            return b""
+        count = min(length, self._file_size - start)
+        budget = self._remaining_budget()
+        if budget is not None and count > budget:
+            raise GuangyapanReadBudgetExceeded("光鸭读取超过本次预算")
+        return self._request_range(start, count, budget)
 
     def close(self) -> None:
         self._client.close()
@@ -176,14 +192,7 @@ class GuangyapanRangeReader:
         except httpx.RequestError as exc:
             raise GuangyapanRequestError("光鸭直链网络读取失败") from exc
 
-    def _fetch(self, start: int, requested: int) -> None:
-        budget = self._remaining_budget()
-        if budget is not None and budget <= 0:
-            raise GuangyapanReadBudgetExceeded("光鸭读取超过本次预算")
-        count = max(self._chunk_size, requested)
-        if budget is not None:
-            count = min(count, budget)
-
+    def _request_range(self, start: int, count: int, budget: int | None) -> bytes:
         last_error: Exception | None = None
         attempts = len(self._retry_delays) + 1
         for attempt in range(attempts):
@@ -197,11 +206,32 @@ class GuangyapanRangeReader:
                     raise
                 last_error = exc
             else:
-                self._buffer = body
-                self._buffer_start = start
                 self.fetched_bytes += len(body)
-                return
+                return body
             if attempt + 1 < attempts:
                 base = self._retry_delays[attempt]
                 time.sleep(base + random.uniform(0.0, base * 0.25))
         raise GuangyapanObjectNotReadyError("光鸭文件暂不可读（刚落盘）") from last_error
+
+    def _fetch(self, start: int, requested: int) -> None:
+        budget = self._remaining_budget()
+        if budget is not None and budget <= 0:
+            raise GuangyapanReadBudgetExceeded("光鸭读取超过本次预算")
+        if start == self._last_fetch_end:
+            self._sequential_streak += 1
+        else:
+            self._sequential_streak = 0
+        # 连续顺序读（如打开容器读 moov/MKV 头部）自动放大块大小减少 5 req/s 往返；
+        # 一旦发生非连续 seek 立刻回落到 _chunk_size，保持随机抽帧低流量。
+        effective_chunk = min(
+            self._max_sequential_chunk_size,
+            self._chunk_size << min(self._sequential_streak, 4),
+        )
+        count = max(effective_chunk, requested)
+        if budget is not None:
+            count = min(count, budget)
+
+        body = self._request_range(start, count, budget)
+        self._buffer = body
+        self._buffer_start = start
+        self._last_fetch_end = start + len(body)

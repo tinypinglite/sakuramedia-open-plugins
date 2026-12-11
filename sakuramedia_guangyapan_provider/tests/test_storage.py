@@ -750,6 +750,93 @@ def test_range_reader_enforces_budget_while_streaming(
         reader.close()
 
 
+def test_range_reader_read_range_fetches_exact_bytes_and_enforces_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_ranges: list[str] = []
+    payload = bytes(range(256)) * 1024  # 256 KiB
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        range_header = request.headers["range"]
+        requested_ranges.append(range_header)
+        bounds = range_header.removeprefix("bytes=").split("-")
+        start, end = int(bounds[0]), int(bounds[1])
+        chunk = payload[start : end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            request=request,
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        range_reader_module.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    reader = GuangyapanRangeReader(
+        url="https://cdn.example/file",
+        file_size_bytes=len(payload),
+        chunk_size=64 * 1024,
+        max_fetched_bytes=5000,
+        retry_delays=(),
+    )
+    try:
+        data = reader.read_range(1000, 1234)
+        assert data == payload[1000:2234]
+        assert requested_ranges == ["bytes=1000-2233"]
+        assert reader.fetched_bytes == 1234
+        assert reader.tell() == 0  # 不污染顺序读游标
+        with pytest.raises(GuangyapanReadBudgetExceeded):
+            reader.read_range(5000, 4000)
+    finally:
+        reader.close()
+
+
+def test_range_reader_ramps_sequential_reads_and_resets_on_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_lengths: list[int] = []
+    file_size = 2 * 1024 * 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bounds = request.headers["range"].removeprefix("bytes=").split("-")
+        start, end = int(bounds[0]), int(bounds[1])
+        length = end - start + 1
+        requested_lengths.append(length)
+        return httpx.Response(
+            206,
+            content=b"a" * length,
+            headers={"Content-Range": f"bytes {start}-{end}/{file_size}"},
+            request=request,
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        range_reader_module.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    reader = GuangyapanRangeReader(
+        url="https://cdn.example/file",
+        file_size_bytes=file_size,
+        chunk_size=64 * 1024,
+        max_sequential_chunk_size=256 * 1024,
+        retry_delays=(),
+    )
+    try:
+        reader.read(64 * 1024)  # 64K
+        reader.read(64 * 1024)  # 连续读放大到 128K
+        reader.read(128 * 1024)  # 再连续读放大到 256K（命中缓冲剩余 64K + 拉 256K）
+        reader.seek(1024 * 1024)  # 随机 seek 必须立刻回落到 64K
+        reader.read(16 * 1024)
+    finally:
+        reader.close()
+
+    assert requested_lengths == [64 * 1024, 128 * 1024, 256 * 1024, 64 * 1024]
+
+
 # ---------------------------------------------------------------- 播放 / 迁移
 
 

@@ -1479,13 +1479,8 @@ class GuangyapanStorageProvider:
     ) -> ThumbnailGeneration:
         file_id = _entry_file_id(media.storage_ref, operation="generate_thumbnails")
         duration = int(media.duration_seconds or 0)
-        if duration <= 0:
-            probed = self._probe_or_empty(file_id, size_bytes=media.file_size_bytes)
-            duration = int(probed.get("duration_seconds") or 0)
-        if duration <= 0:
-            raise _error("generate_thumbnails", "unsupported", "光鸭媒体时长未知，无法生成缩略图")
-
-        offsets = list(range(0, duration, _THUMBNAIL_INTERVAL_SECONDS)) or [0]
+        started_at = time.monotonic()
+        stats: dict[str, Any] = {}
         try:
             artifacts = _generate_thumbnails(
                 reader_factory=lambda: self._reader(
@@ -1498,6 +1493,7 @@ class GuangyapanStorageProvider:
                 interval_seconds=_THUMBNAIL_INTERVAL_SECONDS,
                 workspace=Path(workspace),
                 progress_callback=progress_callback,
+                stats_out=stats,
             )
         except GuangyapanObjectNotReadyError as exc:
             raise ThumbnailGenerationDeferred(
@@ -1510,8 +1506,28 @@ class GuangyapanStorageProvider:
             self._log_failure("generate_thumbnails", exc, file_id)
             raise _cloud_error("generate_thumbnails", exc) from exc
 
+        resolved_duration = int(stats.get("duration_seconds") or duration)
+        if resolved_duration <= 0:
+            raise _error("generate_thumbnails", "unsupported", "光鸭媒体时长未知，无法生成缩略图")
+        expected_count = int(
+            stats.get("expected_count")
+            or len(list(range(0, resolved_duration, _THUMBNAIL_INTERVAL_SECONDS)) or [0])
+        )
+        fetched_bytes = int(stats.get("fetched_bytes") or 0)
+        logger.info(
+            "光鸭缩略图生成完成 library_id={} media_id={} mode={} generated={}/{} "
+            "fetched_mib={:.2f} elapsed_seconds={:.2f}",
+            self.library.library_id,
+            media.media_id,
+            stats.get("mode", "unknown"),
+            len(artifacts),
+            expected_count,
+            fetched_bytes / (1024 * 1024),
+            time.monotonic() - started_at,
+        )
+
         return ThumbnailGeneration(
-            expected_count=len(offsets),
+            expected_count=expected_count,
             artifacts=tuple(
                 ThumbnailArtifact(offset_seconds=offset, relative_path=path)
                 for offset, path in artifacts
