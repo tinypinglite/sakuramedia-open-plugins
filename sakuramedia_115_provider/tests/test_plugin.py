@@ -74,11 +74,13 @@ def _submitted(**overrides) -> dict:
     return config
 
 
-def test_register_passes_configured_thumbnail_workers_to_storage(tmp_path: Path) -> None:
+def test_register_ignores_deprecated_thumbnail_hls_max_workers_setting(
+    tmp_path: Path,
+) -> None:
     registration = plugin.register(
         PluginContext(
             plugin_id=plugin.PLUGIN_ID,
-            settings={"thumbnail_hls_max_workers": 6},
+            settings={"thumbnail_hls_max_workers": 6, "auto_delete_after_import": True},
             data_dir=tmp_path / "data",
         )
     )
@@ -86,7 +88,8 @@ def test_register_passes_configured_thumbnail_workers_to_storage(tmp_path: Path)
 
     provider = bundle.build_storage(library=_previous())
 
-    assert provider._hls_max_workers == 6
+    assert provider.library.library_id == 1
+    assert "thumbnail_hls_max_workers" not in plugin.Cloud115ProviderSettings.model_fields
 
 
 def test_prepare_exchanges_web_cookie_and_resolves_configured_roots(

@@ -1,7 +1,7 @@
 """Minimal async 115 client used only by this provider plugin.
 
-It deliberately covers the provider's four needs: folders/files, offline
-tasks, direct links, and HLS playlists.  It has no dependency on the host's
+It deliberately covers the provider's three needs: folders/files, offline
+tasks, and direct links.  It has no dependency on the host's
 legacy cloud115 implementation.
 """
 
@@ -18,7 +18,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, ClassVar, Literal, Protocol
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from loguru import logger
@@ -45,7 +45,6 @@ from .exceptions import (
 _AUTH_ERRNOS = {99, 911, 50003, 50004, 99999, 990009, 990017, 20130827}
 _NOT_FOUND_ERRNOS = {20121, 20125, 990002, 4100003, 4100008}
 _DUPLICATE_NAME_ERRNOS = {20004}
-_M3U8_ATTR = re.compile(r'([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))')
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 DEVICE_APPS = frozenset({"wechatmini", "alipaymini"})
 
@@ -102,26 +101,6 @@ class Cloud115DirectUrl:
     url: str
     user_agent: str
     expires_at: int
-
-
-@dataclass(frozen=True, slots=True)
-class Cloud115VideoDefinition:
-    bandwidth: int
-    resolution: str
-    label: str
-    playlist_url: str
-
-
-@dataclass(frozen=True, slots=True)
-class Cloud115VideoSegment:
-    index: int
-    url: str
-    duration_seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class Cloud115VideoInfo:
-    definitions: tuple[Cloud115VideoDefinition, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1055,78 +1034,6 @@ class Cloud115Client:
             "subtitles": [],
         }
 
-    async def get_video_info(self, pickcode: str) -> Cloud115VideoInfo:
-        payload = await self._json(
-            "GET",
-            "https://webapi.115.com/files/video",
-            params={"pickcode": pickcode},
-        )
-        try:
-            raw_status = payload.get("file_status")
-            status = 1 if raw_status is None else int(raw_status)
-        except (TypeError, ValueError):
-            status = 1
-        if status != 1:
-            raise Cloud115VideoUnavailableError("115 视频转码尚未就绪")
-        master_url = payload.get("video_url")
-        if not isinstance(master_url, str) or not master_url:
-            raise Cloud115VideoUnavailableError("115 未提供 HLS 播放列表")
-        text = await self._text(master_url)
-        definitions: list[Cloud115VideoDefinition] = []
-        attributes: dict[str, str] | None = None
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if line.startswith("#EXT-X-STREAM-INF:"):
-                attributes = self._playlist_attributes(line.partition(":")[2])
-                continue
-            if not line or line.startswith("#"):
-                continue
-            current = attributes or {}
-            attributes = None
-            try:
-                bandwidth = int(current.get("BANDWIDTH") or 0)
-            except ValueError:
-                bandwidth = 0
-            definitions.append(
-                Cloud115VideoDefinition(
-                    bandwidth=bandwidth,
-                    resolution=current.get("RESOLUTION", ""),
-                    label=current.get("NAME", ""),
-                    playlist_url=urljoin(master_url, line),
-                )
-            )
-        if not definitions:
-            raise Cloud115VideoUnavailableError("115 HLS 播放列表为空")
-        return Cloud115VideoInfo(definitions=tuple(definitions))
-
-    async def get_video_segments(
-        self, definition: Cloud115VideoDefinition
-    ) -> tuple[Cloud115VideoSegment, ...]:
-        text = await self._text(definition.playlist_url)
-        segments: list[Cloud115VideoSegment] = []
-        duration: float | None = None
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if line.startswith("#EXTINF:"):
-                try:
-                    duration = float(line.partition(":")[2].split(",", 1)[0])
-                except ValueError:
-                    duration = 0.0
-                continue
-            if not line or line.startswith("#"):
-                continue
-            segments.append(
-                Cloud115VideoSegment(
-                    index=len(segments),
-                    url=urljoin(definition.playlist_url, line),
-                    duration_seconds=duration or 0.0,
-                )
-            )
-            duration = None
-        if not segments:
-            raise Cloud115VideoUnavailableError("115 HLS 分片为空")
-        return tuple(segments)
-
     async def list_offline_tasks(self, *, page: int = 1) -> tuple[tuple[Cloud115OfflineTask, ...], int]:
         payload = await self._json(
             "GET",
@@ -1264,16 +1171,6 @@ class Cloud115Client:
             data={"flag": "1" if delete_files else "0", "hash[0]": info_hash},
         )
 
-    async def _text(self, url: str) -> str:
-        return (await self._request("GET", url)).text
-
-    @staticmethod
-    def _playlist_attributes(value: str) -> dict[str, str]:
-        return {
-            match.group(1): match.group(2) if match.group(2) is not None else match.group(3)
-            for match in _M3U8_ATTR.finditer(value)
-        }
-
     @staticmethod
     def _direct_url_expiry(url: str) -> int:
         try:
@@ -1410,26 +1307,6 @@ async def find_or_create_subdir(
             if entry.is_dir and entry.name == name:
                 return entry.entry_id
         raise
-
-
-def choose_hls_definition(
-    definitions: tuple[Cloud115VideoDefinition, ...], *, lowest: bool = False
-) -> Cloud115VideoDefinition:
-    if not definitions:
-        raise Cloud115VideoUnavailableError("115 HLS 播放列表为空")
-    if not lowest:
-        return max(definitions, key=lambda item: item.bandwidth)
-
-    def resolution_key(item: Cloud115VideoDefinition) -> tuple[int, int, int, int]:
-        try:
-            width, height = (int(value) for value in item.resolution.lower().split("x", 1))
-        except (AttributeError, TypeError, ValueError):
-            return (1, 0, 0, max(0, item.bandwidth))
-        if width <= 0 or height <= 0:
-            return (1, 0, 0, max(0, item.bandwidth))
-        return (0, width * height, height, max(0, item.bandwidth))
-
-    return min(definitions, key=resolution_key)
 
 
 def run_sync(awaitable):

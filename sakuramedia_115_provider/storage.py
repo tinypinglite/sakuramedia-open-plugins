@@ -10,7 +10,6 @@ import random
 import re
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -53,9 +52,7 @@ from .cloud115 import (
     Cloud115Client,
     Cloud115DirectUrl,
     Cloud115Entry,
-    Cloud115VideoSegment,
     TransferState,
-    choose_hls_definition,
     find_or_create_subdir,
     run_sync,
 )
@@ -69,13 +66,13 @@ from .exceptions import (
     Cloud115VideoUnavailableError,
     safe_error_message,
 )
-from .hls_reader import Cloud115HlsSegmentReader
 from .merged_mp4 import Mp4MergeError
 from .merged_playback import build_layout as build_merged_layout
 from .merged_playback import merged_range_requests_response
 from .merged_source import Cloud115MergedSource
 from .playback import Cloud115Playback
 from .range_reader import Cloud115RangeReader
+from .thumbnails import generate_thumbnails as _generate_thumbnails
 
 _BROWSER_USER_AGENT = Cloud115Client.DEFAULT_USER_AGENT
 REF_VERSION = 1
@@ -86,11 +83,9 @@ EXTERNAL_MEDIA_REF_KIND = "cloud115_external_media"
 STAGE_RECEIPT_KIND = "cloud115_stage"
 TRANSFER_RECEIPT_KIND = "cloud115_transfer_stage"
 THUMBNAIL_INTERVAL_SECONDS = 10
-THUMBNAIL_HLS_MAX_WORKERS = 4
-THUMBNAIL_PROGRESS_LOG_SEGMENT_INTERVAL = 50
-THUMBNAIL_PROGRESS_LOG_INTERVAL_SECONDS = 5
-# 缩略图只读关键帧附近数据，小块可显著减少 Range 流量。
-_THUMBNAIL_RANGE_CHUNK_BYTES = 64 * 1024
+# 常规 MP4 走精确关键帧 Range（单帧 1 请求、不按块放大）；
+# 非 MP4（MKV/AVI/WMV）回退 PyAV 容器抽帧时，128 KiB 块可覆盖多数 HEVC/VC-1 关键帧并减少往返次数。
+_THUMBNAIL_RANGE_CHUNK_BYTES = 128 * 1024
 COVER_MAX_FETCHED_BYTES = 64 * 1024 * 1024
 IMPORT_PROBE_MAX_FETCHED_BYTES = 64 * 1024 * 1024
 IMPORT_PROBE_REQUEST_DELAY_RANGE = (1.0, 2.0)
@@ -308,7 +303,6 @@ class Cloud115StorageProvider:
         *,
         library: LibraryHandle,
         data_dir: Path,
-        hls_max_workers: int = THUMBNAIL_HLS_MAX_WORKERS,
     ) -> None:
         config = library.provider_config
         if not isinstance(config, dict):
@@ -325,7 +319,6 @@ class Cloud115StorageProvider:
         self._device_cookie = cookie
         self._media_root_cid = media_root if isinstance(media_root, str) else ""
         self.data_dir = data_dir
-        self._hls_max_workers = hls_max_workers
         self._playback = Cloud115Playback(device_cookie=cookie)
         self._transfer_state = TransferState()
         self._transfer_directories: dict[str, dict[str, str]] = {}
@@ -1836,297 +1829,80 @@ class Cloud115StorageProvider:
         self, *, media: MediaHandle, workspace: Path,
         progress_callback: Callable[[str], None] | None = None,
     ) -> ThumbnailGeneration:
-        if progress_callback:
-            progress_callback("正在获取视频分片")
         try:
             import av
-            from PIL import Image
         except ImportError as exc:
             raise ThumbnailBackendUnavailable(
                 "缩略图组件不可用", error_code="thumbnail_components_unavailable"
             ) from exc
         workspace = _workspace(workspace, operation="generate_thumbnails")
+        duration = int(media.duration_seconds or 0)
+        started_at = time.monotonic()
+        stats: dict[str, Any] = {}
         try:
-            targets, expected_count = run_sync(self._thumbnail_targets(media))
-        except Cloud115VideoUnavailableError as exc:
-            logger.info("115 缩略图无 HLS，回退原文件 Range library_id={} media_id={} reason={}",
-                        self.library.library_id, media.media_id, safe_error_message(exc))
-            return self._generate_range_thumbnails(
-                media=media,
-                workspace=workspace,
+            artifacts = _generate_thumbnails(
                 av=av,
-                image_module=Image,
+                reader_factory=lambda: self._range_reader(
+                    media,
+                    operation="generate_thumbnails",
+                    max_fetched_bytes=media.file_size_bytes,
+                    chunk_size=_THUMBNAIL_RANGE_CHUNK_BYTES,
+                ),
+                duration_seconds=duration,
+                interval_seconds=THUMBNAIL_INTERVAL_SECONDS,
+                workspace=workspace,
                 progress_callback=progress_callback,
+                stats_out=stats,
             )
         except Cloud115NotFoundError as exc:
-            logger.warning("115 缩略图目标不存在 library_id={} media_id={} reason={}",
-                           self.library.library_id, media.media_id, safe_error_message(exc))
-            raise _error("generate_thumbnails", "source_not_found", "115 视频未提供 HLS") from None
-        except Cloud115Error as exc:
-            logger.warning("115 缩略图目标解析失败 library_id={} media_id={} error_type={} reason={}",
-                           self.library.library_id, media.media_id, type(exc).__name__, safe_error_message(exc))
-            raise ThumbnailBackendUnavailable(
-                "115 缩略图服务暂不可用", error_code="cloud115_thumbnail_unavailable"
-            ) from exc
-
-        total_segments = len(targets)
-        logger.info(
-            "115 thumbnail generation started media_id={} target_segments={} expected_thumbnails={}",
-            media.media_id,
-            total_segments,
-            expected_count,
-        )
-        started_at = time.monotonic()
-        last_progress_log_at = started_at
-        completed_segments = 0
-        generated_thumbnails = 0
-        if progress_callback:
-            progress_callback(f"正在生成缩略图 · 已生成 0/{expected_count} 张")
-
-        def log_progress() -> None:
-            logger.info(
-                "115 thumbnail generation progress media_id={} completed_segments={}/{} "
-                "generated_thumbnails={}/{} elapsed_seconds={}",
-                media.media_id,
-                completed_segments,
-                total_segments,
-                generated_thumbnails,
-                expected_count,
-                int(time.monotonic() - started_at),
-            )
-
-        artifacts: list[ThumbnailArtifact] = []
-        with ThreadPoolExecutor(max_workers=self._hls_max_workers) as executor:
-            futures = {
-                executor.submit(
-                    self._decode_hls_segment,
-                    segment=segment,
-                    offset_seconds=offset_seconds,
-                    workspace=workspace,
-                    av=av,
-                    image_module=Image,
-                ): segment.index
-                for segment, offset_seconds in targets
-            }
-            remaining = set(futures)
-            next_segment_log = THUMBNAIL_PROGRESS_LOG_SEGMENT_INTERVAL
-            while remaining:
-                completed, remaining = wait(
-                    remaining,
-                    timeout=THUMBNAIL_PROGRESS_LOG_INTERVAL_SECONDS,
-                    return_when=FIRST_COMPLETED,
-                )
-                now = time.monotonic()
-                if not completed:
-                    log_progress()
-                    last_progress_log_at = now
-                    continue
-                for future in completed:
-                    completed_segments += 1
-                    try:
-                        generated = future.result()
-                        artifacts.extend(generated)
-                        generated_thumbnails += len(generated)
-                    except Cloud115RequestError as exc:
-                        logger.warning("115 缩略图分片读取失败 library_id={} media_id={} segment_index={} reason={}",
-                                       self.library.library_id, media.media_id, futures[future], safe_error_message(exc))
-                        raise ThumbnailBackendUnavailable(
-                            "115 HLS 分片读取失败",
-                            error_code="cloud115_thumbnail_unavailable",
-                        ) from exc
-                    except Exception as exc:
-                        logger.warning(
-                            "115 HLS thumbnail segment failed media_id={} segment_index={} detail={}",
-                            media.media_id,
-                            futures[future],
-                            safe_error_message(exc),
-                        )
-                if progress_callback:
-                    progress_callback(
-                        f"正在生成缩略图 · 已生成 {generated_thumbnails}/{expected_count} 张"
-                        f" · 分片 {completed_segments}/{total_segments}"
-                    )
-                if (
-                    completed_segments >= next_segment_log
-                    or now - last_progress_log_at >= THUMBNAIL_PROGRESS_LOG_INTERVAL_SECONDS
-                ):
-                    log_progress()
-                    last_progress_log_at = now
-                    while completed_segments >= next_segment_log:
-                        next_segment_log += THUMBNAIL_PROGRESS_LOG_SEGMENT_INTERVAL
-        artifacts.sort(key=lambda item: item.offset_seconds)
-        logger.info(
-            "115 thumbnail generation completed media_id={} completed_segments={} "
-            "generated_thumbnails={} expected_thumbnails={} elapsed_seconds={}",
-            media.media_id,
-            completed_segments,
-            generated_thumbnails,
-            expected_count,
-            int(time.monotonic() - started_at),
-        )
-        return ThumbnailGeneration(expected_count=expected_count, artifacts=tuple(artifacts))
-
-    async def _thumbnail_targets(
-        self, media: MediaHandle
-    ) -> tuple[list[tuple[Cloud115VideoSegment, int]], int]:
-        entry = _media_entry(media.storage_ref, operation="generate_thumbnails")
-        async with Cloud115Client(self._device_cookie) as client:
-            info = await client.get_video_info(entry.pickcode)
-            segments = await client.get_video_segments(
-                choose_hls_definition(info.definitions, lowest=True)
-            )
-        return _thumbnail_targets(segments)
-
-    @staticmethod
-    def _decode_hls_segment(
-        *,
-        segment: Cloud115VideoSegment,
-        offset_seconds: int,
-        workspace: Path,
-        av,
-        image_module,
-    ) -> list[ThumbnailArtifact]:
-        reader = Cloud115HlsSegmentReader(
-            segment.url,
-            user_agent=_BROWSER_USER_AGENT,
-        )
-        container = None
-        try:
-            container = av.open(
-                reader, format="mpegts", options={"probesize": str(128 * 1024)}
-            )
-            if not container.streams.video:
-                raise ValueError("hls_video_stream_missing")
-            frame = next(
-                (item for item in container.decode(container.streams.video[0]) if not item.is_corrupt),
-                None,
-            )
-            if frame is None:
-                raise ValueError("hls_clean_frame_missing")
-            image = frame.to_image()
-            try:
-                image.thumbnail((640, 360), image_module.Resampling.LANCZOS)
-                destination = workspace / f"thumbnail-{offset_seconds}.webp"
-                image.save(destination, format="WEBP", quality=82, method=4)
-                return [
-                    ThumbnailArtifact(
-                        offset_seconds=offset_seconds,
-                        relative_path=destination.name,
-                    )
-                ]
-            finally:
-                image.close()
-        finally:
-            if container is not None:
-                container.close()
-            reader.close()
-
-    def _generate_range_thumbnails(
-        self,
-        *,
-        media: MediaHandle,
-        workspace: Path,
-        av,
-        image_module,
-        progress_callback: Callable[[str], None] | None,
-    ) -> ThumbnailGeneration:
-        reader = self._range_reader(
-            media,
-            operation="generate_thumbnails",
-            max_fetched_bytes=media.file_size_bytes,
-            chunk_size=_THUMBNAIL_RANGE_CHUNK_BYTES,
-        )
-        container = None
-        artifacts: list[ThumbnailArtifact] = []
-        planned_count = 0
-        failed_count = 0
-        seen_offsets: set[int] = set()
-        started_at = time.monotonic()
-        try:
-            container = av.open(reader, mode="r")
-            if not container.streams.video:
-                raise ValueError("video stream missing")
-            video = container.streams.video[0]
-            duration = _container_duration_seconds(container, video, av) or int(
-                media.duration_seconds or 0
-            )
-            if duration <= 0:
-                raise ThumbnailBackendUnavailable(
-                    "115 原文件视频时长无效",
-                    error_code="cloud115_thumbnail_unavailable",
-                )
-            offsets = tuple(range(0, duration, THUMBNAIL_INTERVAL_SECONDS))
-            planned_count = len(offsets)
-            if progress_callback:
-                progress_callback(f"正在使用原文件 Range 生成缩略图 · 已生成 0/{planned_count} 张")
-            for offset in offsets:
-                if progress_callback:
-                    progress_callback(
-                        f"正在使用原文件 Range 生成缩略图 · 读取 {offset} 秒"
-                        f" · 已生成 {len(artifacts)}/{planned_count} 张"
-                    )
-                actual_offset = None
-                try:
-                    container.seek(offset * av.time_base, backward=True, any_frame=False)
-                    frame = next(
-                        (item for item in container.decode(video) if not item.is_corrupt),
-                        None,
-                    )
-                    if frame is None:
-                        raise ValueError("clean frame missing")
-                    actual_offset = _frame_offset_seconds(frame, video, offset)
-                    if actual_offset not in seen_offsets:
-                        image = frame.to_image()
-                        try:
-                            image.thumbnail((640, 360), image_module.Resampling.LANCZOS)
-                            destination = workspace / f"thumbnail-{actual_offset}.webp"
-                            image.save(destination, format="WEBP", quality=82, method=4)
-                        finally:
-                            image.close()
-                except Cloud115RequestError as exc:
-                    raise ThumbnailBackendUnavailable(
-                        "115 原文件 Range 读取失败",
-                        error_code="cloud115_thumbnail_unavailable",
-                    ) from exc
-                except Exception as exc:
-                    logger.warning(
-                        "115 原文件 Range 缩略图生成失败 library_id={} media_id={} offset_seconds={} reason={}",
-                        self.library.library_id,
-                        media.media_id,
-                        offset,
-                        safe_error_message(exc),
-                    )
-                    failed_count += 1
-                    continue
-                if actual_offset is not None and actual_offset not in seen_offsets:
-                    seen_offsets.add(actual_offset)
-                    artifacts.append(
-                        ThumbnailArtifact(
-                            offset_seconds=actual_offset,
-                            relative_path=f"thumbnail-{actual_offset}.webp",
-                        )
-                    )
-                if progress_callback:
-                    progress_callback(
-                        f"正在使用原文件 Range 生成缩略图 · 已生成 {len(artifacts)}/{planned_count} 张"
-                    )
-        finally:
-            if container is not None:
-                container.close()
-            reader.close()
-            logger.info(
-                "115 原文件 Range 缩略图生成结束 library_id={} media_id={} generated_thumbnails={} "
-                "expected_thumbnails={} fetched_bytes={} elapsed_seconds={:.2f}",
+            logger.warning(
+                "115 缩略图目标不存在 library_id={} media_id={} reason={}",
                 self.library.library_id,
                 media.media_id,
-                len(artifacts),
-                len(artifacts) + failed_count,
-                reader.fetched_bytes,
-                time.monotonic() - started_at,
+                safe_error_message(exc),
             )
+            raise _error("generate_thumbnails", "source_not_found", "115 原文件不存在") from None
+        except Cloud115Error as exc:
+            logger.warning(
+                "115 原文件 Range 缩略图读取失败 library_id={} media_id={} error_type={} reason={}",
+                self.library.library_id,
+                media.media_id,
+                type(exc).__name__,
+                safe_error_message(exc),
+            )
+            raise ThumbnailBackendUnavailable(
+                "115 原文件 Range 读取失败",
+                error_code="cloud115_thumbnail_unavailable",
+            ) from exc
+
+        resolved_duration = int(stats.get("duration_seconds") or duration)
+        if resolved_duration <= 0:
+            raise ThumbnailBackendUnavailable(
+                "115 原文件视频时长无效",
+                error_code="cloud115_thumbnail_unavailable",
+            )
+        expected_count = int(
+            stats.get("expected_count")
+            or len(list(range(0, resolved_duration, THUMBNAIL_INTERVAL_SECONDS)) or [0])
+        )
+        fetched_bytes = int(stats.get("fetched_bytes") or 0)
+        logger.info(
+            "115 缩略图生成完成 library_id={} media_id={} mode={} generated={}/{} "
+            "fetched_mib={:.2f} elapsed_seconds={:.2f}",
+            self.library.library_id,
+            media.media_id,
+            stats.get("mode", "unknown"),
+            len(artifacts),
+            expected_count,
+            fetched_bytes / (1024 * 1024),
+            time.monotonic() - started_at,
+        )
         return ThumbnailGeneration(
-            expected_count=len(artifacts) + failed_count,
-            artifacts=tuple(artifacts),
+            expected_count=expected_count,
+            artifacts=tuple(
+                ThumbnailArtifact(offset_seconds=offset, relative_path=path)
+                for offset, path in artifacts
+            ),
         )
 
     def create_clip(
@@ -2480,52 +2256,6 @@ def _workspace(workspace: Path, *, operation: str) -> Path:
         return path
     except OSError as exc:
         raise _error(operation, "unavailable", "工作目录不可用", retryable=True) from exc
-
-
-def _thumbnail_targets(
-    segments: tuple[Cloud115VideoSegment, ...],
-) -> tuple[list[tuple[Cloud115VideoSegment, int]], int]:
-    timeline: list[tuple[Cloud115VideoSegment, float, float]] = []
-    duration = 0.0
-    for segment in segments:
-        length = max(0.0, float(segment.duration_seconds))
-        if length <= 0:
-            continue
-        start = duration
-        duration += length
-        timeline.append((segment, start, duration))
-    if not timeline:
-        raise Cloud115VideoUnavailableError("115 HLS 分片时长无效")
-
-    selected: dict[int, tuple[Cloud115VideoSegment, int]] = {}
-    index = 0
-    for offset in range(0, int(duration), THUMBNAIL_INTERVAL_SECONDS):
-        while index < len(timeline) - 1 and offset >= timeline[index][2]:
-            index += 1
-        segment, start, _end = timeline[index]
-        actual_offset = max(0, int(start))
-        selected.setdefault(actual_offset, (segment, actual_offset))
-    if not selected:
-        segment = timeline[0][0]
-        selected[0] = (segment, 0)
-    targets = list(selected.values())
-    return targets, len(targets)
-
-
-def _frame_offset_seconds(frame, video, fallback: int) -> int:
-    """Convert an absolute frame timestamp to a playback-relative second."""
-    frame_time = getattr(frame, "time", None)
-    time_base = getattr(video, "time_base", None)
-    if frame_time is None:
-        pts = getattr(frame, "pts", None)
-        if pts is not None and time_base is not None:
-            frame_time = float(pts * time_base)
-    if frame_time is None:
-        return max(0, int(fallback))
-    start_time = getattr(video, "start_time", None)
-    if start_time is not None and time_base is not None:
-        frame_time -= float(start_time * time_base)
-    return max(0, int(frame_time))
 
 
 def _container_duration_seconds(container, video, av) -> int:

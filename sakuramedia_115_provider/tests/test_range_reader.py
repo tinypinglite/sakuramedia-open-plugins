@@ -187,3 +187,55 @@ def test_range_reader_exhausts_retries_and_avoids_double_delay_with_budget(
     assert ok_reader.fetched_bytes == 2
     assert sleeps == [3.0, 0.5]
     ok_reader.close()
+
+
+def test_range_reader_read_range_and_sequential_chunk_ramp_up(monkeypatch) -> None:
+    payload = bytes(range(256))
+    seen_ranges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers["range"]
+        seen_ranges.append(rng)
+        start_s, end_s = rng.removeprefix("bytes=").split("-")
+        start, end = int(start_s), int(end_s)
+        chunk = payload[start : end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            request=request,
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        range_reader.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    reader = range_reader.Cloud115RangeReader(
+        "https://direct.example/file",
+        user_agent="fixed-ua",
+        file_size_bytes=len(payload),
+        chunk_size=4,
+        max_sequential_chunk_size=16,
+    )
+    try:
+        # read_range 严格按精确区间拉取，不放大块
+        assert reader.read_range(10, 3) == payload[10:13]
+        assert seen_ranges[-1] == "bytes=10-12"
+
+        # 顺序 read 连续拉取时块大小按 4 -> 8 -> 16 递增，seek 后立刻回落到 4
+        assert reader.read(4) == payload[0:4]
+        assert reader.read(8) == payload[4:12]
+        assert reader.read(16) == payload[12:28]
+        reader.seek(100)
+        assert reader.read(4) == payload[100:104]
+        assert seen_ranges[1:] == [
+            "bytes=0-3",
+            "bytes=4-11",
+            "bytes=12-27",
+            "bytes=100-103",
+        ]
+    finally:
+        reader.close()

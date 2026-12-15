@@ -20,7 +20,6 @@ from sakuramedia_115_provider.cipher import (
 )
 from sakuramedia_115_provider.cloud115 import (
     Cloud115Client,
-    choose_hls_definition,
     exchange_web_cookie_for_device,
 )
 from sakuramedia_115_provider.exceptions import (
@@ -636,50 +635,6 @@ def test_video_metadata_rejects_missing_size_or_duration(field, value):
     asyncio.run(run())
 
 
-def test_hls_playlists_are_parsed_with_one_stable_user_agent() -> None:
-    seen_user_agents: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen_user_agents.append(request.headers["user-agent"])
-        if request.url.path == "/files/video":
-            return httpx.Response(
-                200,
-                json={
-                    "state": True,
-                    "file_status": 1,
-                    "video_url": "https://hls.example/master.m3u8",
-                },
-            )
-        if request.url.path == "/master.m3u8":
-            return httpx.Response(
-                200,
-                text="""#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=300\nhigh.m3u8\n""",
-            )
-        if request.url.path == "/high.m3u8":
-            return httpx.Response(200, text="#EXTM3U\n#EXTINF:4.0,\nfirst.ts\n")
-        raise AssertionError(request.url)
-
-    async def run() -> None:
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        try:
-            cloud = Cloud115Client(
-                "UID=123456_A1_x; CID=c; SEID=s; ignored=value",
-                user_agent="provider-ua",
-                http_client=client,
-            )
-            info = await cloud.get_video_info("pickcode")
-            definition = choose_hls_definition(info.definitions)
-            segments = await cloud.get_video_segments(definition)
-            assert definition.bandwidth == 300
-            assert segments[0].url == "https://hls.example/first.ts"
-            assert cloud.snapshot_cookies() == "UID=123456_A1_x; CID=c; SEID=s"
-        finally:
-            await client.aclose()
-
-    asyncio.run(run())
-    assert seen_user_agents == ["provider-ua", "provider-ua", "provider-ua"]
-
-
 def test_cookie_probe_handles_expired_responses_without_following_redirects() -> None:
     async def check(case: str, expected: bool) -> None:
         requests: list[httpx.Request] = []
@@ -1099,22 +1054,6 @@ def test_offline_duplicate_matches_live_nested_errtype_response():
             )
             with pytest.raises(Cloud115OfflineTaskExistsError):
                 await client.add_offline_url("magnet:?xt=urn:btih:" + "a" * 40, save_dir_id="test")
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("payload", [
-    {"state": True, "file_status": 0},
-    {"state": True, "file_status": 1},
-])
-def test_hls_unavailable_is_distinct_from_upstream_failure(payload) -> None:
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
-        ) as http_client:
-            client = Cloud115Client("UID=123456_A1_x; CID=c; SEID=s", http_client=http_client)
-            with pytest.raises(Cloud115VideoUnavailableError):
-                await client.get_video_info("pc")
 
     asyncio.run(run())
 

@@ -1,4 +1,7 @@
-from pydantic import BaseModel, ConfigDict, Field
+from collections.abc import Mapping
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Cloud115ProviderSettings(BaseModel):
@@ -6,16 +9,6 @@ class Cloud115ProviderSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    thumbnail_hls_max_workers: int = Field(
-        default=4,
-        ge=1,
-        le=16,
-        title="缩略图 HLS 分片并发数",
-        description=(
-            "同时下载并解码的 HLS 分片数量，调大可加快缩略图生成，"
-            "过高可能触发网盘限速（修改后需重启容器生效）"
-        ),
-    )
     auto_delete_after_import: bool = Field(
         default=False,
         title="导入成功后自动删除下载目录",
@@ -24,3 +17,12 @@ class Cloud115ProviderSettings(BaseModel):
             "自动删除 115 离线任务及该任务的保存目录（保留 SakuraMedia 下载记录；修改后需重启容器生效）"
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_deprecated_hls_setting(cls, data: Any) -> Any:
+        # 兼容升级：旧版配置里可能残留已废弃的 thumbnail_hls_max_workers；
+        # 宿主传入的 context.settings 为 MappingProxyType，这里需按 Mapping 判断。
+        if isinstance(data, Mapping) and "thumbnail_hls_max_workers" in data:
+            return {k: v for k, v in data.items() if k != "thumbnail_hls_max_workers"}
+        return data

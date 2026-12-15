@@ -513,7 +513,6 @@ class Cloud115MediaProviderBundle:
         return Cloud115StorageProvider(
             library=library,
             data_dir=self.data_dir,
-            hls_max_workers=self._settings.thumbnail_hls_max_workers,
         )
 
 

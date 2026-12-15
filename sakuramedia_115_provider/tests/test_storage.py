@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import ClassVar
@@ -17,9 +16,6 @@ from sakuramedia_115_provider.cloud115 import (
     Cloud115Entry,
     Cloud115RapidUploadResult,
     Cloud115SpaceUsage,
-    Cloud115VideoDefinition,
-    Cloud115VideoInfo,
-    Cloud115VideoSegment,
 )
 from sakuramedia_115_provider.exceptions import (
     Cloud115AuthError,
@@ -36,8 +32,7 @@ from src.plugins.provider_protocol import (
     MediaHandle,
     MediaTransferSourceInfo,
     ProviderOperationError,
-    ThumbnailArtifact,
-    ThumbnailGeneration,
+    ThumbnailBackendUnavailable,
 )
 
 
@@ -78,21 +73,6 @@ class FakeClient:
             "video": {"width": 1920, "height": 1080},
             "audio": None, "subtitles": [],
         }
-
-    async def get_video_info(self, _pickcode: str) -> Cloud115VideoInfo:
-        return Cloud115VideoInfo(
-            definitions=(
-                Cloud115VideoDefinition(1, "1920x1080", "原画", "https://hls.example/video.m3u8"),
-            )
-        )
-
-    async def get_video_segments(
-        self, _definition: Cloud115VideoDefinition
-    ) -> tuple[Cloud115VideoSegment, ...]:
-        return (
-            Cloud115VideoSegment(0, "https://hls.example/0.ts", 10.4),
-            Cloud115VideoSegment(1, "https://hls.example/1.ts", 20.6),
-        )
 
 
 class ScanClient:
@@ -894,11 +874,6 @@ def test_stage_copy_returns_remote_media_ref_and_abort_removes_copy(monkeypatch,
         "123",
     )
     provider = storage.Cloud115StorageProvider(library=library, data_dir=tmp_path)
-    async def forbidden(*_args, **_kwargs):
-        raise AssertionError("metadata must not read direct URLs or HLS")
-
-    monkeypatch.setattr(FakeClient, "get_video_info", forbidden)
-    monkeypatch.setattr(FakeClient, "get_video_segments", forbidden)
 
     source = ImportFile(
         source_ref={
@@ -1500,378 +1475,68 @@ def test_compute_file_hash_rejects_a_changed_remote_size(monkeypatch, tmp_path) 
     assert exc_info.value.code == "unavailable"
 
 
-def test_thumbnail_generation_reports_target_lookup_and_generated_counts(monkeypatch, tmp_path):
-    media = _hash_media(10)
-    provider = storage.Cloud115StorageProvider(library=media.library, data_dir=tmp_path)
-    progress = []
-
-    async def targets(_media):
-        assert progress == ["正在获取视频分片"]
-        return [
-            (SimpleNamespace(index=0), 0),
-            (SimpleNamespace(index=1), 10),
-        ], 2
-
-    monkeypatch.setattr(provider, "_thumbnail_targets", targets)
-    monkeypatch.setattr(
-        provider, "_decode_hls_segment",
-        lambda **kwargs: [
-            ThumbnailArtifact(
-                kwargs["offset_seconds"],
-                f"{kwargs['offset_seconds']}.webp",
-            )
-        ],
-    )
-    generation = provider.generate_thumbnails(
-        media=media, workspace=tmp_path / "thumbnails", progress_callback=progress.append,
-    )
-    assert len(generation.artifacts) == 2
-    assert "已生成 0/2 张" in progress[1]
-    assert "已生成 2/2 张" in progress[-1]
-    assert "分片 2/2" in progress[-1]
-
-
-def test_thumbnail_generation_uses_configured_hls_workers(monkeypatch, tmp_path) -> None:
-    media = _hash_media(10)
-    provider = storage.Cloud115StorageProvider(
-        library=media.library, data_dir=tmp_path, hls_max_workers=4
-    )
-    recorded: list[int | None] = []
-
-    class RecordingPool(ThreadPoolExecutor):
-        def __init__(self, max_workers=None, **kwargs) -> None:
-            recorded.append(max_workers)
-            super().__init__(max_workers=max_workers, **kwargs)
-
-    async def targets(_media):
-        return [(SimpleNamespace(index=0), 0)], 1
-
-    monkeypatch.setattr(provider, "_thumbnail_targets", targets)
-    monkeypatch.setattr(provider, "_decode_hls_segment", lambda **_kwargs: [])
-    monkeypatch.setattr(storage, "ThreadPoolExecutor", RecordingPool)
-
-    generation = provider.generate_thumbnails(
-        media=media, workspace=tmp_path / "thumbnails"
-    )
-
-    assert recorded == [4]
-    assert generation.expected_count == 1
-
-
-def test_thumbnail_generation_falls_back_to_range_when_hls_is_unavailable(
+def test_generate_thumbnails_uses_single_connection_range_and_reports_progress(
     monkeypatch, tmp_path
 ) -> None:
-    media = replace(_hash_media(99), duration_seconds=20)
+    from test_thumbnails import BytesReader, build_video
+
+    data = build_video(
+        frames=250,
+        keyframe_interval=10,
+        fps=10,
+        movflags="+faststart",
+        tmp_path=tmp_path,
+    )
+    media = replace(_hash_media(len(data)), duration_seconds=25)
     provider = storage.Cloud115StorageProvider(library=media.library, data_dir=tmp_path)
-    calls = {}
-
-    async def unavailable(_media):
-        raise Cloud115VideoUnavailableError("115 未提供 HLS 播放列表")
-
-    def fallback(**kwargs):
-        calls.update(kwargs)
-        return ThumbnailGeneration(
-            expected_count=2,
-            artifacts=(ThumbnailArtifact(0, "thumbnail-0.webp"), ThumbnailArtifact(10, "thumbnail-10.webp")),
-        )
-
-    monkeypatch.setattr(provider, "_thumbnail_targets", unavailable)
-    monkeypatch.setattr(provider, "_generate_range_thumbnails", fallback)
-
-    generation = provider.generate_thumbnails(media=media, workspace=tmp_path / "thumbnails")
-
-    assert generation.expected_count == 2
-    assert len(generation.artifacts) == 2
-    assert calls["media"] is media
-
-
-def test_generate_range_thumbnails_writes_frames_without_request_delay(
-    monkeypatch, tmp_path
-) -> None:
-    media = replace(_hash_media(99), duration_seconds=25)
-    provider = storage.Cloud115StorageProvider(library=media.library, data_dir=tmp_path)
-    workspace = tmp_path / "thumbnails"
-    workspace.mkdir()
-    reader_calls = []
-
-    class Reader:
-        fetched_bytes = 123
-
-        def close(self):
-            reader_calls.append(("close",))
-
-    class Image:
-        def __init__(self):
-            self.thumbnail_args = None
-
-        def thumbnail(self, size, resampling):
-            self.thumbnail_args = (size, resampling)
-
-        def save(self, destination, **_kwargs):
-            destination.write_bytes(b"webp")
-
-        def close(self):
-            pass
-
-    class Frame:
-        is_corrupt = False
-
-        def __init__(self, time):
-            self.time = time
-
-        def to_image(self):
-            return Image()
-
-    class Container:
-        video = SimpleNamespace(time_base=1 / 90_000, start_time=90)
-        streams = SimpleNamespace(video=[video])
-
-        def __init__(self):
-            self.frame_times = iter((0.001, 8.342666666666666, 16.684333333333335))
-
-        def seek(self, offset, **_kwargs):
-            seeks.append(offset)
-
-        def decode(self, _video):
-            return iter((Frame(next(self.frame_times)),))
-
-        def close(self):
-            pass
-
-    seeks = []
-
-    class AV:
-        time_base = 1
-
-        @staticmethod
-        def open(_reader, *, mode):
-            assert mode == "r"
-            return Container()
-
-    class ImageModule:
-        class Resampling:
-            LANCZOS = object()
+    reader_calls: list[tuple] = []
+    progress: list[str] = []
 
     def range_reader(
         _media, *, operation, max_fetched_bytes, request_delay_range=None, chunk_size
     ):
-        reader_calls.append(
-            (operation, max_fetched_bytes, request_delay_range, chunk_size)
-        )
-        return Reader()
+        reader_calls.append((operation, max_fetched_bytes, request_delay_range, chunk_size))
+        return BytesReader(data)
 
     monkeypatch.setattr(provider, "_range_reader", range_reader)
-    progress = []
+    workspace = tmp_path / "thumbnails"
 
-    generation = provider._generate_range_thumbnails(
-        media=media,
-        workspace=workspace,
-        av=AV,
-        image_module=ImageModule,
-        progress_callback=progress.append,
+    generation = provider.generate_thumbnails(
+        media=media, workspace=workspace, progress_callback=progress.append
     )
 
     assert generation.expected_count == 3
-    assert [artifact.offset_seconds for artifact in generation.artifacts] == [0, 8, 16]
-    assert [artifact.relative_path for artifact in generation.artifacts] == [
-        "thumbnail-0.webp",
-        "thumbnail-8.webp",
-        "thumbnail-16.webp",
-    ]
-    assert seeks == [0, 10, 20]
+    offsets = [artifact.offset_seconds for artifact in generation.artifacts]
+    assert len(offsets) == 3
+    assert offsets[0] == 0
+    assert offsets == sorted(set(offsets))
+    assert all(0 <= offset <= 25 for offset in offsets)
     assert reader_calls == [
-        ("generate_thumbnails", 99, None, 64 * 1024),
-        ("close",),
+        ("generate_thumbnails", len(data), None, storage._THUMBNAIL_RANGE_CHUNK_BYTES)
     ]
-    assert all((workspace / name).read_bytes() == b"webp" for name in (
-        "thumbnail-0.webp",
-        "thumbnail-8.webp",
-        "thumbnail-16.webp",
-    ))
-    assert progress[0] == "正在使用原文件 Range 生成缩略图 · 已生成 0/3 张"
-    assert progress[-1] == "正在使用原文件 Range 生成缩略图 · 已生成 3/3 张"
+    assert all((workspace / artifact.relative_path).is_file() for artifact in generation.artifacts)
+    assert progress and "已生成 3/3 张" in progress[-1]
 
 
-def test_generate_range_thumbnails_deduplicates_actual_offsets(monkeypatch, tmp_path) -> None:
-    media = replace(_hash_media(99), duration_seconds=35)
+def test_generate_thumbnails_maps_not_found_and_range_errors(monkeypatch, tmp_path) -> None:
+    media = replace(_hash_media(99), duration_seconds=20)
     provider = storage.Cloud115StorageProvider(library=media.library, data_dir=tmp_path)
-    workspace = tmp_path / "thumbnails"
-    workspace.mkdir()
 
-    class Reader:
-        fetched_bytes = 0
+    def raise_not_found(*_args, **_kwargs):
+        raise Cloud115NotFoundError("missing")
 
-        def close(self):
-            pass
+    monkeypatch.setattr(provider, "_range_reader", raise_not_found)
+    with pytest.raises(ProviderOperationError) as exc_info:
+        provider.generate_thumbnails(media=media, workspace=tmp_path / "ws1")
+    assert exc_info.value.code == "source_not_found"
 
-    class Image:
-        def thumbnail(self, *_args):
-            pass
+    def raise_request_error(*_args, **_kwargs):
+        raise Cloud115RequestError("upstream timeout")
 
-        def save(self, destination, **_kwargs):
-            destination.write_bytes(b"webp")
-
-        def close(self):
-            pass
-
-    class Frame:
-        is_corrupt = False
-
-        def __init__(self, time):
-            self.time = time
-
-        def to_image(self):
-            return Image()
-
-    class Container:
-        video = SimpleNamespace(time_base=1, start_time=0)
-        streams = SimpleNamespace(video=[video])
-
-        def __init__(self):
-            self.frame_times = iter((0, 8.34, 8.34, None))
-
-        def seek(self, _offset, **_kwargs):
-            pass
-
-        def decode(self, _video):
-            frame_time = next(self.frame_times)
-            return iter(()) if frame_time is None else iter((Frame(frame_time),))
-
-        def close(self):
-            pass
-
-    class AV:
-        time_base = 1
-
-        @staticmethod
-        def open(_reader, *, mode):
-            assert mode == "r"
-            return Container()
-
-    class ImageModule:
-        class Resampling:
-            LANCZOS = object()
-
-    monkeypatch.setattr(provider, "_range_reader", lambda *_args, **_kwargs: Reader())
-
-    generation = provider._generate_range_thumbnails(
-        media=media,
-        workspace=workspace,
-        av=AV,
-        image_module=ImageModule,
-        progress_callback=None,
-    )
-
-    assert generation.expected_count == 3
-    assert [artifact.offset_seconds for artifact in generation.artifacts] == [0, 8]
-    assert sorted(path.name for path in workspace.iterdir()) == [
-        "thumbnail-0.webp",
-        "thumbnail-8.webp",
-    ]
-
-
-def test_generate_range_thumbnails_reads_duration_from_container_when_media_lacks_it(
-    monkeypatch, tmp_path
-) -> None:
-    media = replace(_hash_media(99), duration_seconds=0)
-    provider = storage.Cloud115StorageProvider(library=media.library, data_dir=tmp_path)
-    workspace = tmp_path / "thumbnails"
-    workspace.mkdir()
-    seeks = []
-
-    class Reader:
-        fetched_bytes = 0
-
-        def close(self):
-            pass
-
-    class Image:
-        def thumbnail(self, *_args):
-            pass
-
-        def save(self, destination, **_kwargs):
-            destination.write_bytes(b"webp")
-
-        def close(self):
-            pass
-
-    class Frame:
-        is_corrupt = False
-
-        def to_image(self):
-            return Image()
-
-    class Container:
-        duration = 25_000_000
-        streams = SimpleNamespace(video=[object()])
-
-        def seek(self, offset, **_kwargs):
-            seeks.append(offset)
-
-        def decode(self, _video):
-            return iter((Frame(),))
-
-        def close(self):
-            pass
-
-    class AV:
-        time_base = 1_000_000
-
-        @staticmethod
-        def open(_reader, *, mode):
-            assert mode == "r"
-            return Container()
-
-    class ImageModule:
-        class Resampling:
-            LANCZOS = object()
-
-    monkeypatch.setattr(provider, "_range_reader", lambda *_args, **_kwargs: Reader())
-
-    generation = provider._generate_range_thumbnails(
-        media=media,
-        workspace=workspace,
-        av=AV,
-        image_module=ImageModule,
-        progress_callback=None,
-    )
-
-    assert generation.expected_count == 3
-    assert [artifact.offset_seconds for artifact in generation.artifacts] == [0, 10, 20]
-    assert seeks == [0, 10_000_000, 20_000_000]
-
-
-def test_thumbnail_targets_group_offsets_by_hls_segment() -> None:
-    targets, expected_count = storage._thumbnail_targets(
-        (
-            Cloud115VideoSegment(0, "https://hls.example/0.ts", 6),
-            Cloud115VideoSegment(1, "https://hls.example/1.ts", 6),
-            Cloud115VideoSegment(2, "https://hls.example/2.ts", 6),
-        )
-    )
-
-    assert expected_count == 2
-    assert [(segment.index, offset) for segment, offset in targets] == [
-        (0, 0),
-        (1, 6),
-    ]
-
-
-def test_thumbnail_targets_use_cumulative_segment_starts_and_deduplicate() -> None:
-    targets, expected_count = storage._thumbnail_targets(
-        (
-            Cloud115VideoSegment(0, "https://hls.example/0.ts", 10.123),
-            Cloud115VideoSegment(1, "https://hls.example/1.ts", 10.01),
-            Cloud115VideoSegment(2, "https://hls.example/2.ts", 18.185),
-        )
-    )
-
-    assert expected_count == 3
-    assert [(segment.index, offset) for segment, offset in targets] == [
-        (0, 0),
-        (1, 10),
-        (2, 20),
-    ]
+    monkeypatch.setattr(provider, "_range_reader", raise_request_error)
+    with pytest.raises(ThumbnailBackendUnavailable) as backend_exc:
+        provider.generate_thumbnails(media=media, workspace=tmp_path / "ws2")
+    assert backend_exc.value.error_code == "cloud115_thumbnail_unavailable"
 
 
 @pytest.mark.parametrize(
