@@ -18,17 +18,23 @@ from sakuramedia_guangyapan_provider.pyav_tools import (
 class BytesReader(io.BytesIO):
     """把内存里的 mp4 当成远端读取器喂给 PyAV。"""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, host: str = "edge01.example.com") -> None:
         super().__init__(data)
         self.file_size = len(data)
+        self.current_host = host
         self.fetched_bytes = 0
         self.exact_calls: list[tuple[int, int]] = []
+        self.was_closed = False
 
     def read_range(self, start: int, length: int) -> bytes:
         chunk = self.getvalue()[start : start + length]
         self.exact_calls.append((start, len(chunk)))
         self.fetched_bytes += len(chunk)
         return chunk
+
+    def close(self) -> None:
+        self.was_closed = True
+        super().close()
 
     def __enter__(self) -> "BytesReader":
         return self
@@ -231,3 +237,122 @@ def test_thumbnail_dimensions_preserve_aspect_without_upscaling() -> None:
     assert _thumbnail_dimensions(4320, 2160) == (640, 320)
     assert _thumbnail_dimensions(1440, 1080) == (480, 360)
     assert _thumbnail_dimensions(320, 240) == (320, 240)
+
+
+def test_mp4_exact_multi_host_splits_work_sorts_offsets_and_closes_extra_readers(
+    tmp_path: Path,
+) -> None:
+    data = build_video(frames=250, keyframe_interval=10, movflags="+faststart", tmp_path=tmp_path)
+    baseline_ws = tmp_path / "baseline"
+    baseline_ws.mkdir()
+    baseline = generate_thumbnails(
+        reader_factory=lambda: BytesReader(data, host="sh01-httpdown.guangyacdn.com"),
+        duration_seconds=25,
+        interval_seconds=1,
+        workspace=baseline_ws,
+    )
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    stats: dict[str, object] = {}
+    primary = BytesReader(data, host="sh01-httpdown.guangyacdn.com")
+    extras = [
+        BytesReader(data, host="sh02-httpdown.guangyacdn.com"),
+        BytesReader(data, host="sh03-httpdown.guangyacdn.com"),
+    ]
+    seen_primary_hosts: list[str] = []
+
+    def extra_factory(primary_host: str) -> list[BytesReader]:
+        seen_primary_hosts.append(primary_host)
+        return extras
+
+    artifacts = generate_thumbnails(
+        reader_factory=lambda: primary,
+        extra_readers_factory=extra_factory,
+        duration_seconds=25,
+        interval_seconds=1,
+        workspace=workspace,
+        stats_out=stats,
+    )
+
+    assert seen_primary_hosts == ["sh01-httpdown.guangyacdn.com"]
+    assert stats["mode"] == "mp4_exact"
+    assert stats["edge_hosts"] == 3
+    assert [offset for offset, _ in artifacts] == [offset for offset, _ in baseline]
+    assert len(artifacts) >= 20
+    assert stats["fetched_bytes"] == primary.fetched_bytes + sum(r.fetched_bytes for r in extras)
+    assert all(r.was_closed for r in extras)
+    for _offset, rel in artifacts:
+        assert workspace.joinpath(rel).is_file()
+
+
+def test_mp4_exact_multi_host_fails_over_when_one_edge_reader_errors(
+    tmp_path: Path,
+) -> None:
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRequestError
+
+    class FlakyReader(BytesReader):
+        def read_range(self, start: int, length: int) -> bytes:
+            if len(self.exact_calls) >= 1:
+                raise GuangyapanRequestError("edge 503")
+            return super().read_range(start, length)
+
+    data = build_video(frames=250, keyframe_interval=10, movflags="+faststart", tmp_path=tmp_path)
+    baseline_ws = tmp_path / "baseline"
+    baseline_ws.mkdir()
+    baseline = generate_thumbnails(
+        reader_factory=lambda: BytesReader(data, host="sh01-httpdown.guangyacdn.com"),
+        duration_seconds=25,
+        interval_seconds=1,
+        workspace=baseline_ws,
+    )
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    primary = BytesReader(data, host="sh01-httpdown.guangyacdn.com")
+    flaky = FlakyReader(data, host="sh02-httpdown.guangyacdn.com")
+    healthy = BytesReader(data, host="sh03-httpdown.guangyacdn.com")
+
+    artifacts = generate_thumbnails(
+        reader_factory=lambda: primary,
+        extra_readers_factory=lambda _host: [flaky, healthy],
+        duration_seconds=25,
+        interval_seconds=1,
+        workspace=workspace,
+    )
+
+    assert [offset for offset, _ in artifacts] == [offset for offset, _ in baseline]
+    assert flaky.was_closed and healthy.was_closed
+
+
+def test_mp4_exact_multi_host_propagates_when_all_edge_readers_fail(
+    tmp_path: Path,
+) -> None:
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRequestError
+
+    class FailAfterFirstFrameReader(BytesReader):
+        def read_range(self, start: int, length: int) -> bytes:
+            # 允许 moov 与首帧成功，后续拉帧全部报错
+            if len(self.exact_calls) >= 3:
+                raise GuangyapanRequestError("all edges 503")
+            return super().read_range(start, length)
+
+    class AlwaysFailReader(BytesReader):
+        def read_range(self, start: int, length: int) -> bytes:
+            raise GuangyapanRequestError("extra edge 503")
+
+    data = build_video(frames=250, keyframe_interval=10, movflags="+faststart", tmp_path=tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    primary = FailAfterFirstFrameReader(data, host="sh01-httpdown.guangyacdn.com")
+    extra = AlwaysFailReader(data, host="sh02-httpdown.guangyacdn.com")
+
+    with pytest.raises(GuangyapanRequestError):
+        generate_thumbnails(
+            reader_factory=lambda: primary,
+            extra_readers_factory=lambda _host: [extra],
+            duration_seconds=25,
+            interval_seconds=1,
+            workspace=workspace,
+        )
+    assert extra.was_closed

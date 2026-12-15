@@ -12,6 +12,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -65,6 +66,10 @@ class GuangyapanRangeReader:
     @property
     def file_size(self) -> int:
         return self._file_size
+
+    @property
+    def current_host(self) -> str:
+        return urlsplit(self._url).netloc if self._url else ""
 
     def readable(self) -> bool:
         return True

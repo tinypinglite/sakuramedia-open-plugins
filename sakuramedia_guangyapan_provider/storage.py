@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from loguru import logger
 from src.plugins.provider_protocol import (
@@ -105,6 +106,10 @@ _THUMBNAIL_INTERVAL_SECONDS = 10
 # 抽帧只取关键帧，单次 seek 只需读一张关键帧（实测中位 192-256 KiB）。
 # 读块取 64 KiB（range_reader 的下限）：块越大单次 seek 多读越多，64 KiB 最省流量。
 _THUMBNAIL_READ_CHUNK_BYTES = 64 * 1024
+# 光鸭 CDN 按「边缘节点域名 + IP」独立限速 5 req/s，同一文件所在机房通常有 2–3 个节点；
+# 抽帧前最多额外取 8 次直链凑齐最多 3 个不同节点并行拉取，每个节点仍严格单连接顺序请求。
+_THUMBNAIL_MAX_EDGE_HOSTS = 3
+_THUMBNAIL_EDGE_DISCOVERY_MAX_CALLS = 8
 _IMPORT_DIRECTORY_CACHE_BATCHES = 4
 _IMPORT_OP_DIRECTORY_PREFIX = "op-"
 _MAX_ANCESTOR_DEPTH = 64
@@ -1489,6 +1494,11 @@ class GuangyapanStorageProvider:
                     max_fetched_bytes=_THUMBNAIL_MAX_FETCHED_BYTES,
                     chunk_size=_THUMBNAIL_READ_CHUNK_BYTES,
                 ),
+                extra_readers_factory=lambda primary_host: self._discover_extra_thumbnail_readers(
+                    file_id=file_id,
+                    file_size=media.file_size_bytes,
+                    primary_host=primary_host,
+                ),
                 duration_seconds=duration,
                 interval_seconds=_THUMBNAIL_INTERVAL_SECONDS,
                 workspace=Path(workspace),
@@ -1515,11 +1525,12 @@ class GuangyapanStorageProvider:
         )
         fetched_bytes = int(stats.get("fetched_bytes") or 0)
         logger.info(
-            "光鸭缩略图生成完成 library_id={} media_id={} mode={} generated={}/{} "
-            "fetched_mib={:.2f} elapsed_seconds={:.2f}",
+            "光鸭缩略图生成完成 library_id={} media_id={} mode={} edge_hosts={} "
+            "generated={}/{} fetched_mib={:.2f} elapsed_seconds={:.2f}",
             self.library.library_id,
             media.media_id,
             stats.get("mode", "unknown"),
+            int(stats.get("edge_hosts") or 1),
             len(artifacts),
             expected_count,
             fetched_bytes / (1024 * 1024),
@@ -1873,6 +1884,53 @@ class GuangyapanStorageProvider:
             max_fetched_bytes=max_fetched_bytes,
             **kwargs,
         )
+
+    def _discover_extra_thumbnail_readers(
+        self,
+        *,
+        file_id: str,
+        file_size: int,
+        primary_host: str,
+    ) -> list[GuangyapanRangeReader]:
+        """探测同一文件的其余 CDN 边缘节点，为每个不同节点创建独立顺序 RangeReader。"""
+        seen_hosts = {primary_host} if primary_host else set()
+        readers: list[GuangyapanRangeReader] = []
+        if len(seen_hosts) >= _THUMBNAIL_MAX_EDGE_HOSTS:
+            return readers
+        try:
+            for _ in range(_THUMBNAIL_EDGE_DISCOVERY_MAX_CALLS):
+                try:
+                    url, url_duration = self._client.download_url(file_id)
+                except GuangyapanError as exc:
+                    logger.info(
+                        "光鸭缩略图多节点探测提前结束 library_id={} file_id={} discovered={} reason={}",
+                        self.library.library_id,
+                        file_id,
+                        len(seen_hosts),
+                        exc,
+                    )
+                    break
+                host = urlsplit(url).netloc
+                if not host or host in seen_hosts:
+                    continue
+                seen_hosts.add(host)
+                readers.append(
+                    GuangyapanRangeReader(
+                        url=url,
+                        url_expires_at=time.time() + max(60, url_duration - 300),
+                        url_provider=lambda: self._client.download_url(file_id),
+                        file_size_bytes=file_size,
+                        max_fetched_bytes=_THUMBNAIL_MAX_FETCHED_BYTES,
+                        chunk_size=_THUMBNAIL_READ_CHUNK_BYTES,
+                    )
+                )
+                if len(seen_hosts) >= _THUMBNAIL_MAX_EDGE_HOSTS:
+                    break
+        except BaseException:
+            for reader in readers:
+                reader.close()
+            raise
+        return readers
 
     def _probe_or_empty(
         self, file_id: str, *, size_bytes: int, propagate_fatal: bool = False

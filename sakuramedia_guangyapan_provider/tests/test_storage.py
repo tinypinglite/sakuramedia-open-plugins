@@ -1651,3 +1651,69 @@ def test_stage_import_replay_and_copy_fallback_gcid(
     )
     assert staged_fallback.content_md5 is None
     assert staged_fallback.content_gcid == "F" * 40
+
+
+def test_discover_extra_thumbnail_readers_dedups_hosts_and_handles_rate_limit(
+    provider: GuangyapanStorageProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRateLimitError
+
+    client: FakeClient = provider._client  # type: ignore[assignment]
+    responses = iter(
+        [
+            ("https://sh01-httpdown.guangyacdn.com/a", 21600),
+            ("https://sh02-httpdown.guangyacdn.com/b", 21600),
+            ("https://sh02-httpdown.guangyacdn.com/c", 21600),
+            ("https://sh03-httpdown.guangyacdn.com/d", 21600),
+            ("https://sh04-httpdown.guangyacdn.com/e", 21600),
+        ]
+    )
+    calls: list[str] = []
+
+    def fake_download_url(file_id: str) -> tuple[str, int]:
+        calls.append(file_id)
+        return next(responses)
+
+    monkeypatch.setattr(client, "download_url", fake_download_url)
+    readers = provider._discover_extra_thumbnail_readers(
+        file_id="2",
+        file_size=4096,
+        primary_host="sh01-httpdown.guangyacdn.com",
+    )
+    try:
+        assert [r.current_host for r in readers] == [
+            "sh02-httpdown.guangyacdn.com",
+            "sh03-httpdown.guangyacdn.com",
+        ]
+        # 凑满 3 个独立节点后立刻停止，不再继续请求第 5 次
+        assert len(calls) == 4
+    finally:
+        for reader in readers:
+            reader.close()
+
+    # 探测过程遇限流应提前收口并返回已找到的节点，不抛错中断缩略图生成
+    partial = iter(
+        [
+            ("https://qd02-httpdown.guangyacdn.com/x", 21600),
+        ]
+    )
+
+    def flaky_download_url(_file_id: str) -> tuple[str, int]:
+        try:
+            return next(partial)
+        except StopIteration as exc:
+            raise GuangyapanRateLimitError("rate limited") from exc
+
+    monkeypatch.setattr(client, "download_url", flaky_download_url)
+    partial_readers = provider._discover_extra_thumbnail_readers(
+        file_id="2",
+        file_size=4096,
+        primary_host="qd01-httpdown.guangyacdn.com",
+    )
+    try:
+        assert [r.current_host for r in partial_readers] == [
+            "qd02-httpdown.guangyacdn.com"
+        ]
+    finally:
+        for reader in partial_readers:
+            reader.close()

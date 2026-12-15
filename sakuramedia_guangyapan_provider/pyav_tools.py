@@ -10,15 +10,20 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 import queue
 import struct
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .exceptions import GuangyapanError, GuangyapanRequestError
+from .exceptions import (
+    GuangyapanError,
+    GuangyapanReadBudgetExceeded,
+    GuangyapanRequestError,
+)
 from .merged_mp4 import _Mdhd, _Mvhd, _parse_boxes_bytes, _parse_track
 
 _THUMBNAIL_WIDTH = 640
@@ -31,7 +36,10 @@ _MP4_HEAD_PROBE_BYTES = 64 * 1024
 _MP4_MAX_TOP_BOXES = 64
 _MP4_MAX_MOOV_BYTES = 64 * 1024 * 1024
 _MP4_KEYFRAME_COVERAGE_THRESHOLD = 0.90
-_MP4_DECODE_QUEUE_SIZE = 4
+_MP4_DECODE_QUEUE_SIZE = 16
+_MP4_MAX_DECODE_WORKERS = 2
+_MP4_MULTI_HOST_MIN_TARGETS = 20
+_MP4_MAX_HOST_FAILOVER_RETRIES = 2
 _MP4_CODEC_BOXES: dict[str, tuple[str, str]] = {
     "avc1": ("h264", "avcC"),
     "avc3": ("h264", "avcC"),
@@ -394,6 +402,7 @@ def _generate_thumbnails_mp4(
     *,
     av,
     reader: Any,
+    extra_readers_factory: Callable[[str], Sequence[Any]] | None,
     duration_seconds: int,
     interval_seconds: int,
     workspace: Path,
@@ -437,14 +446,14 @@ def _generate_thumbnails_mp4(
     ):
         return None
 
-    codec_ctx = av.CodecContext.create(index.codec_name, "r")
-    codec_ctx.extradata = index.extradata
-    codec_ctx.thread_count = 1
+    first_codec_ctx = av.CodecContext.create(index.codec_name, "r")
+    first_codec_ctx.extradata = index.extradata
+    first_codec_ctx.thread_count = 1
 
     # 首帧先同步验证，确认裸包 + extradata 可正常解码后再跑完整流水线
     first_time, first_kf = targets[0]
     first_payload = _read_exact(reader, first_kf.byte_offset, first_kf.byte_size)
-    first_frame = _decode_raw_keyframe(av, codec_ctx, first_payload)
+    first_frame = _decode_raw_keyframe(av, first_codec_ctx, first_payload)
     if first_frame is None:
         return None
 
@@ -455,69 +464,188 @@ def _generate_thumbnails_mp4(
     if progress_callback is not None:
         progress_callback(f"正在生成缩略图 · 已生成 {len(artifacts)}/{len(offsets)} 张")
 
+    edge_host_count = 1
+    total_fetched_bytes = int(getattr(reader, "fetched_bytes", 0))
     if len(targets) > 1:
-        # 主线程顺序拉精确 Range（严格单连接在飞，遵守 CDN 5 req/s 节奏），
-        # 单消费线程并行做解码 + swscale 缩放 + WebP 编码，消除 CPU 对网络节拍的挤占。
-        work_queue: queue.Queue[tuple[int, int, bytes] | None] = queue.Queue(
-            maxsize=_MP4_DECODE_QUEUE_SIZE
-        )
-        consumer_error: list[BaseException] = []
-        last_index = len(targets) - 1
+        extra_readers: list[Any] = []
+        if (
+            extra_readers_factory is not None
+            and len(targets) >= _MP4_MULTI_HOST_MIN_TARGETS
+        ):
+            primary_host = str(getattr(reader, "current_host", "") or "")
+            extra_readers = list(extra_readers_factory(primary_host) or ())
 
-        def decode_worker() -> None:
-            try:
-                while True:
-                    item = work_queue.get()
-                    if item is None:
-                        return
-                    idx, frame_time, payload = item
-                    frame = _decode_raw_keyframe(av, codec_ctx, payload)
-                    if frame is not None:
-                        destination = workspace / f"thumbnail-{frame_time}.webp"
-                        if _save_thumbnail_frame(frame, destination):
-                            artifacts.append((frame_time, destination.name))
-                    if progress_callback is not None and (idx % 10 == 0 or idx == last_index):
-                        progress_callback(
-                            f"正在生成缩略图 · 已生成 {len(artifacts)}/{len(offsets)} 张"
-                        )
-            except BaseException as exc:  # noqa: BLE001 - 透传回主线程
-                consumer_error.append(exc)
+        with contextlib.ExitStack() as stack:
+            for extra in extra_readers:
+                stack.enter_context(extra)
+            all_readers = [reader, *extra_readers]
+            edge_host_count = len(all_readers)
 
-        worker = threading.Thread(target=decode_worker, name="guangya-mp4-thumb-decode", daemon=True)
-        worker.start()
-        try:
+            # 每个独立 CDN 边缘节点配一条顺序 fetcher（严格单连接在飞，遵守单节点 5 req/s），
+            # 解码线程池并行做解码 + swscale 缩放 + WebP 编码，消除 CPU 对网络节拍的挤占。
+            fetch_queue: queue.Queue[tuple[int, int, _Mp4Keyframe, int]] = queue.Queue()
             for idx, (frame_time, keyframe) in enumerate(targets[1:], start=1):
-                if consumer_error or not worker.is_alive():
-                    break
-                payload = _read_exact(reader, keyframe.byte_offset, keyframe.byte_size)
-                while worker.is_alive() and not consumer_error:
-                    try:
-                        work_queue.put((idx, frame_time, payload), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
-        finally:
-            while worker.is_alive():
-                try:
-                    work_queue.put(None, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-            worker.join()
-        if consumer_error:
-            raise consumer_error[0]
+                fetch_queue.put((idx, frame_time, keyframe, 0))
 
+            decode_queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue(
+                maxsize=max(_MP4_DECODE_QUEUE_SIZE, edge_host_count * 4)
+            )
+            abort_event = threading.Event()
+            state_lock = threading.Lock()
+            fatal_error: list[BaseException] = []
+            active_fetchers = edge_host_count
+            pending_fetches = len(targets) - 1
+            completed_count = 1
+            total_targets = len(targets)
+
+            def record_fatal(exc: BaseException) -> None:
+                with state_lock:
+                    if not fatal_error:
+                        fatal_error.append(exc)
+                abort_event.set()
+
+            def decode_worker(initial_ctx: Any | None = None) -> None:
+                nonlocal completed_count
+                ctx = initial_ctx
+                if ctx is None:
+                    ctx = av.CodecContext.create(index.codec_name, "r")
+                    ctx.extradata = index.extradata
+                    ctx.thread_count = 1
+                try:
+                    while not abort_event.is_set():
+                        try:
+                            item = decode_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            return
+                        frame_time, payload = item
+                        frame = _decode_raw_keyframe(av, ctx, payload)
+                        saved_name: str | None = None
+                        if frame is not None:
+                            destination = workspace / f"thumbnail-{frame_time}.webp"
+                            if _save_thumbnail_frame(frame, destination):
+                                saved_name = destination.name
+                        with state_lock:
+                            if saved_name is not None:
+                                artifacts.append((frame_time, saved_name))
+                            completed_count += 1
+                            done_now = completed_count
+                            artifact_count = len(artifacts)
+                            if progress_callback is not None and (
+                                done_now % 10 == 0 or done_now == total_targets
+                            ):
+                                progress_callback(
+                                    f"正在生成缩略图 · 已生成 {artifact_count}/{len(offsets)} 张"
+                                )
+                except BaseException as exc:  # noqa: BLE001 - 透传回主线程
+                    record_fatal(exc)
+
+            def fetch_worker(edge_reader: Any) -> None:
+                nonlocal active_fetchers, pending_fetches
+                try:
+                    while not abort_event.is_set():
+                        try:
+                            idx, frame_time, keyframe, retries = fetch_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            with state_lock:
+                                if pending_fetches <= 0:
+                                    return
+                            continue
+                        try:
+                            payload = _read_exact(
+                                edge_reader, keyframe.byte_offset, keyframe.byte_size
+                            )
+                        except GuangyapanReadBudgetExceeded as exc:
+                            record_fatal(exc)
+                            return
+                        except GuangyapanError as exc:
+                            with state_lock:
+                                active_fetchers -= 1
+                                remaining = active_fetchers
+                                if remaining > 0 and retries < _MP4_MAX_HOST_FAILOVER_RETRIES:
+                                    requeue = True
+                                elif remaining > 0:
+                                    pending_fetches -= 1
+                                    requeue = False
+                                else:
+                                    if not fatal_error:
+                                        fatal_error.append(exc)
+                                    requeue = False
+                            if requeue:
+                                # 单节点异常但还有健康节点：把当前帧交回队列并仅退出故障节点
+                                fetch_queue.put((idx, frame_time, keyframe, retries + 1))
+                                return
+                            if remaining <= 0:
+                                abort_event.set()
+                            return
+                        with state_lock:
+                            pending_fetches -= 1
+                        while not abort_event.is_set():
+                            try:
+                                decode_queue.put((frame_time, payload), timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                except BaseException as exc:  # noqa: BLE001 - 透传回主线程
+                    record_fatal(exc)
+
+            decode_worker_count = min(_MP4_MAX_DECODE_WORKERS, edge_host_count)
+            dec_threads = [
+                threading.Thread(
+                    target=decode_worker,
+                    args=(first_codec_ctx if i == 0 else None,),
+                    name=f"guangya-mp4-thumb-decode-{i}",
+                    daemon=True,
+                )
+                for i in range(decode_worker_count)
+            ]
+            fetch_threads = [
+                threading.Thread(
+                    target=fetch_worker,
+                    args=(edge_reader,),
+                    name=f"guangya-mp4-thumb-fetch-{i}",
+                    daemon=True,
+                )
+                for i, edge_reader in enumerate(all_readers)
+            ]
+            for thread in dec_threads:
+                thread.start()
+            try:
+                for thread in fetch_threads:
+                    thread.start()
+                for thread in fetch_threads:
+                    thread.join()
+            finally:
+                for _ in dec_threads:
+                    while not abort_event.is_set() and any(t.is_alive() for t in dec_threads):
+                        try:
+                            decode_queue.put(None, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                for thread in dec_threads:
+                    thread.join()
+            total_fetched_bytes = sum(
+                int(getattr(edge_reader, "fetched_bytes", 0)) for edge_reader in all_readers
+            )
+            if fatal_error:
+                raise fatal_error[0]
+
+    artifacts.sort(key=lambda item: item[0])
     if stats_out is not None:
         stats_out["mode"] = "mp4_exact"
+        stats_out["edge_hosts"] = edge_host_count
         stats_out["duration_seconds"] = duration
         stats_out["expected_count"] = len(offsets)
-        stats_out["fetched_bytes"] = int(getattr(reader, "fetched_bytes", 0))
+        stats_out["fetched_bytes"] = total_fetched_bytes
     return artifacts
 
 
 def generate_thumbnails(
     *,
     reader_factory: Callable[[], Any],
+    extra_readers_factory: Callable[[str], Sequence[Any]] | None = None,
     duration_seconds: int,
     interval_seconds: int,
     workspace: Path,
@@ -527,6 +655,7 @@ def generate_thumbnails(
     """按间隔抽关键帧写 WebP，返回 (offset_seconds, relative_path) 列表。
 
     常规 H.264/HEVC MP4 优先走 `moov` 精确关键帧 Range 路径（1 请求/帧、零多读）；
+    提供 `extra_readers_factory` 时按独立 CDN 边缘节点分流并发拉取。
     非 MP4、分片 MP4 或长 GOP 文件自动回退 PyAV 容器单关键帧抽帧路径。
     返回的 offset 均为这一帧的真实时刻，保证点选缩略图跳转精确。
     """
@@ -538,6 +667,7 @@ def generate_thumbnails(
         mp4_artifacts = _generate_thumbnails_mp4(
             av=av,
             reader=reader,
+            extra_readers_factory=extra_readers_factory,
             duration_seconds=requested_duration,
             interval_seconds=step,
             workspace=workspace,
