@@ -266,6 +266,7 @@ def test_submit_magnet_uses_managed_tags_and_safe_remote_path(provider) -> None:
             "tags": "sakuramedia,client:7",
             "save_path": "/downloads/ABC 001",
             "rename": "ABC 001",
+            "use_auto_torrent_management": False,
         }
     ]
     assert fake.logged_in == 1
@@ -339,6 +340,7 @@ def test_submit_torrent_downloads_url_and_submits_bytes(monkeypatch: pytest.Monk
     )
     assert task.remote_id == HASH
     assert fake.add_calls[0]["torrent_files"] == b"torrent-bytes"
+    assert fake.add_calls[0]["use_auto_torrent_management"] is False
     assert "urls" not in fake.add_calls[0]
 
 

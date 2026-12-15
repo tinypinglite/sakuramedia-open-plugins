@@ -763,7 +763,13 @@ class QbittorrentDownloadProvider(TranslatedErrors):
         self._login()
         added = False
         try:
-            kwargs: dict[str, Any] = {"tags": tags, "save_path": save_path, "rename": display_name}
+            # 显式关闭 AutoTMM，避免 qB 开启全局自动管理时忽略 save_path 而落入默认目录。
+            kwargs: dict[str, Any] = {
+                "tags": tags,
+                "save_path": save_path,
+                "rename": display_name,
+                "use_auto_torrent_management": False,
+            }
             kwargs["urls" if source_kind == "magnet" else "torrent_files"] = source_payload
             if not self._add_succeeded(self.client.torrents_add(**kwargs)):
                 raise RuntimeError("qBittorrent rejected torrent")
