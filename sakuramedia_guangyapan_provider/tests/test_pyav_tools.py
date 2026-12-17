@@ -12,6 +12,8 @@ from PIL import Image
 from sakuramedia_guangyapan_provider.pyav_tools import (
     _thumbnail_dimensions,
     generate_thumbnails,
+    open_container,
+    probe_video,
 )
 
 
@@ -356,3 +358,61 @@ def test_mp4_exact_multi_host_propagates_when_all_edge_readers_fail(
             workspace=workspace,
         )
     assert extra.was_closed
+
+
+def _build_mpeg_ps_video(*, frames: int = 50, fps: int = 25, width: int = 160, height: int = 120) -> bytes:
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="mpeg") as container:
+        stream = container.add_stream("mpeg2video", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        for index in range(frames):
+            image = Image.new("RGB", (width, height), (index * 4 % 256, 80, 40))
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = index
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buffer.getvalue()
+
+
+def test_probe_video_opens_mpeg_ps_with_container_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _build_mpeg_ps_video()
+    captured_kwargs: list[dict[str, object]] = []
+    real_open = av.open
+
+    def spy_open(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(av, "open", spy_open)
+
+    probed = probe_video(reader_factory=lambda: BytesReader(data))
+
+    assert probed["video_info"]["videoCodec"] == "mpeg2video"
+    assert probed["video_info"]["resolution"] == {"width": 160, "height": 120}
+    assert captured_kwargs and "container_options" in captured_kwargs[0]
+    assert "options" not in captured_kwargs[0]
+
+
+def test_open_container_passes_probesize_via_container_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _build_mpeg_ps_video(frames=25)
+    captured_kwargs: list[dict[str, object]] = []
+    real_open = av.open
+
+    def spy_open(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(av, "open", spy_open)
+
+    with BytesReader(data) as reader:
+        container = open_container(reader)
+        try:
+            assert container.streams.video[0].codec_context.name == "mpeg2video"
+        finally:
+            container.close()
+
+    assert captured_kwargs == [{"container_options": {"probesize": str(8 * 1024 * 1024)}}]

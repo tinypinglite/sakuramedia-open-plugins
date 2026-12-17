@@ -171,3 +171,48 @@ def test_thumbnail_dimensions_preserve_aspect_without_upscaling() -> None:
     assert _thumbnail_dimensions(3840, 2160) == (640, 360)
     assert _thumbnail_dimensions(1440, 1080) == (480, 360)
     assert _thumbnail_dimensions(320, 240) == (320, 240)
+
+
+def test_mpeg_ps_uses_container_options_in_pyav_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="mpeg") as container:
+        stream = container.add_stream("mpeg2video", rate=25)
+        stream.width = 160
+        stream.height = 120
+        stream.pix_fmt = "yuv420p"
+        for index in range(75):
+            image = Image.new("RGB", (160, 120), (index * 3 % 256, 60, 100))
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = index
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    data = buffer.getvalue()
+
+    captured_kwargs: list[dict[str, object]] = []
+    real_open = av.open
+
+    def spy_open(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(av, "open", spy_open)
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    stats: dict[str, object] = {}
+    artifacts = generate_thumbnails(
+        av=av,
+        reader_factory=lambda: BytesReader(data),
+        duration_seconds=3,
+        interval_seconds=1,
+        workspace=workspace,
+        stats_out=stats,
+    )
+
+    assert stats["mode"] == "pyav"
+    assert artifacts
+    assert captured_kwargs == [{"container_options": {"probesize": str(8 * 1024 * 1024)}}]

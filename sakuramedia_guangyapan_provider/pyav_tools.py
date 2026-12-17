@@ -99,7 +99,9 @@ def _save_thumbnail_frame(frame: Any, destination: Path) -> bool:
 
 def open_container(reader):
     av = _require_av()
-    container = av.open(reader, options={"probesize": str(8 * 1024 * 1024)})
+    # probesize 属容器级选项，必须走 container_options：PyAV 15.x 传 options 会在
+    # MPEG-PS/TS 等 probe 后动态增流的容器上触发 InputContainer c_options 越界释放崩溃（PyAV #2010）。
+    container = av.open(reader, container_options={"probesize": str(8 * 1024 * 1024)})
     if not container.streams.video:
         container.close()
         raise GuangyapanRequestError("光鸭文件没有视频流")
