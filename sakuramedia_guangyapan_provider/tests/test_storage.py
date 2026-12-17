@@ -1036,6 +1036,7 @@ def test_stage_transfer_skips_without_cached_md5(
     )
 
     assert result.status == "not_available"
+    assert result.reason_code == "source_missing_md5"
     assert source.reads == 0
     assert client.created_dirs == []
     assert client.upload_tokens == []

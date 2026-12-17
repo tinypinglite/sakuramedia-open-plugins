@@ -258,6 +258,14 @@ def _staged_media(
     )
 
 
+def _not_available_transfer(reason_code: str) -> StagedMediaTransfer:
+    """兼容旧版宿主协议：仅当 StagedMediaTransfer 声明 reason_code 时回传跳过原因。"""
+    kwargs: dict[str, Any] = {}
+    if "reason_code" in getattr(StagedMediaTransfer, "__dataclass_fields__", {}):
+        kwargs["reason_code"] = reason_code
+    return StagedMediaTransfer(status="not_available", **kwargs)
+
+
 class _Cloud115TransferSource:
     def __init__(
         self,
@@ -1263,7 +1271,7 @@ class Cloud115StorageProvider:
                     self.library.library_id,
                     operation_key,
                 )
-                return StagedMediaTransfer(status="not_available")
+                return _not_available_transfer("source_missing_sha1")
         except (AttributeError, ValueError) as exc:
             raise _error("stage_transfer", "invalid_config", "媒体传输参数无效") from exc
 

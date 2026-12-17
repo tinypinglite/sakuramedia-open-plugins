@@ -412,6 +412,7 @@ def test_stage_transfer_skips_without_source_sha1(monkeypatch, tmp_path):
     )
 
     assert result.status == "not_available"
+    assert result.reason_code == "source_missing_sha1"
 
 
 def test_open_transfer_source_uses_only_media_hashes(monkeypatch, tmp_path):
