@@ -692,9 +692,16 @@ class GuangyapanOfflineDownloadProvider:
                         # 用户在光鸭 App 里自己加的云添加任务，不归我们管
                         continue
                     matched.append((entry[0], entry[1], item))
+                completed_dir_ids = tuple(
+                    str(record.get("dir_id"))
+                    for _key, record, item in matched
+                    if int(item.get("status") or 0) == 2
+                    and isinstance(record.get("dir_id"), str)
+                    and record.get("dir_id")
+                )
                 tree: LibraryTree | None = None
-                if any(int(item.get("status") or 0) == 2 for _key, _record, item in matched):
-                    tree = load_library_tree(client)
+                if completed_dir_ids:
+                    tree = load_library_tree(client, validate_root_ids=completed_dir_ids)
                 return tuple(
                     self._remote_task(client, key, record, item, tree=tree)
                     for key, record, item in matched
@@ -769,7 +776,7 @@ class GuangyapanOfflineDownloadProvider:
         *,
         tree: LibraryTree | None,
     ) -> bool:
-        snapshot = tree or load_library_tree(client)
+        snapshot = tree or load_library_tree(client, validate_root_ids=(directory_id,))
         files = [
             item
             for item in snapshot.subtree_items(directory_id)

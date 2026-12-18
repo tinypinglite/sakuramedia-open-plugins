@@ -671,6 +671,7 @@ class GuangyapanStorageProvider:
             tree = load_library_tree(
                 self._client,
                 progress_callback=lambda current, _total: reporter.tick(current, 0),
+                validate_root_ids=(directory_id,),
             )
             files = tuple(
                 sorted(
@@ -1647,7 +1648,10 @@ class GuangyapanStorageProvider:
 
     def scan_managed_media_ref_keys(self) -> set[str]:
         try:
-            tree = load_library_tree(self._client)
+            tree = load_library_tree(
+                self._client,
+                validate_root_ids=(self._media_root_id,),
+            )
             return {
                 str(item.get("fileId"))
                 for item in tree.subtree_items(self._media_root_id)
@@ -1664,7 +1668,10 @@ class GuangyapanStorageProvider:
     def scan_media_refs(self, *, source_ref: JsonObject) -> tuple[JsonObject, ...]:
         directory_id = _dir_ref(source_ref)
         try:
-            tree = load_library_tree(self._client)
+            tree = load_library_tree(
+                self._client,
+                validate_root_ids=(directory_id,),
+            )
             return tuple(
                 _media_ref(str(item.get("fileId")))
                 for item in tree.subtree_items(directory_id)

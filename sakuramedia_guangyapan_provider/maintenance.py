@@ -155,6 +155,7 @@ def cleanup_empty_media_dirs(reporter: Any | None, params: dict[str, Any] | None
                     progress_callback=lambda current, _total: progress(
                         text="扫描空目录", current=current, total=0
                     ),
+                    validate_root_ids=(media_root_id,),
                 )
                 before_empty, nested_skipped = before.empty_directory_summary(media_root_id)
                 progress(text="复核空目录", detail="正在读取第二份媒体库快照", force=True)
@@ -163,6 +164,7 @@ def cleanup_empty_media_dirs(reporter: Any | None, params: dict[str, Any] | None
                     progress_callback=lambda current, _total: progress(
                         text="复核空目录", current=current, total=0
                     ),
+                    validate_root_ids=(media_root_id,),
                 )
                 after_empty = after.empty_directory_ids(media_root_id)
                 candidates = sorted(before_empty & after_empty)

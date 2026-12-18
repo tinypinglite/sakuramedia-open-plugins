@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
+
+from loguru import logger
 
 from .exceptions import GuangyapanRequestError
 
 LIBRARY_SNAPSHOT_PAGE_SIZE = 1000
+# 实测光鸭 get_file_list：orderBy=0 为文件名、2 为 ctime、3 为 utime。
+# 按 ctime 升序（sortType=0）可让新建条目追加在尾页，移动/改名也不改变位置，
+# 避免并发新增插入列表中部导致分页边界重复。
+LIBRARY_SNAPSHOT_ORDER_BY = 2
+LIBRARY_SNAPSHOT_SORT_TYPE = 0
+LIBRARY_SNAPSHOT_MAX_ATTEMPTS = 3
+LIBRARY_SNAPSHOT_RETRY_DELAYS = (0.5, 1.0)
+
+
+class _SnapshotDriftError(GuangyapanRequestError):
+    """分页扫描期间受并发增删影响导致的瞬态快照不一致。"""
 
 
 def _entry_id(item: dict[str, Any]) -> str:
@@ -29,6 +43,17 @@ def _parent_id(item: dict[str, Any]) -> str:
     return ""
 
 
+def _ancestor_ids(item: dict[str, Any]) -> tuple[str, ...] | None:
+    """返回服务端提供的 fullParentIds 祖先链；字段缺失或不一致时返回 None 退回逐级校验。"""
+    raw = item.get("fullParentIds")
+    if not isinstance(raw, str):
+        return None
+    parts = tuple(part for part in raw.split("/") if part)
+    if not parts and item.get("parentId"):
+        return None
+    return parts
+
+
 class LibraryTree:
     """A complete, validated snapshot of one account's normal file tree."""
 
@@ -36,14 +61,16 @@ class LibraryTree:
         self.items = items
         self._by_id: dict[str, dict[str, Any]] = {}
         self._parent: dict[str, str] = {}
+        self._ancestors: dict[str, tuple[str, ...] | None] = {}
         self._children: dict[str, list[str]] = defaultdict(list)
         for item in items:
             file_id = _entry_id(item)
             if file_id in self._by_id:
-                raise GuangyapanRequestError("光鸭全库列表包含重复文件 ID")
+                raise _SnapshotDriftError("光鸭全库列表包含重复文件 ID")
             self._by_id[file_id] = item
             parent_id = _parent_id(item)
             self._parent[file_id] = parent_id
+            self._ancestors[file_id] = _ancestor_ids(item)
             if parent_id:
                 self._children[parent_id].append(file_id)
         self._relative_paths: dict[tuple[str, str], str | None] = {}
@@ -63,7 +90,7 @@ class LibraryTree:
             visiting.add(current)
             item = self._by_id.get(current)
             if item is None:
-                raise GuangyapanRequestError("光鸭全库父目录链不完整")
+                raise _SnapshotDriftError("光鸭全库父目录链不完整")
             if current == root_id:
                 self._relative_paths[key] = None
                 return None
@@ -91,6 +118,11 @@ class LibraryTree:
             file_id = _entry_id(item)
             if file_id == root_id:
                 continue
+            if root_id:
+                ancestors = self._ancestors.get(file_id)
+                if ancestors is not None and root_id not in ancestors:
+                    # 借助服务端下发的祖先链直接跳过无关目录，避免其他目录被并发删除时拖垮当前扫描。
+                    continue
             try:
                 relative = self.relative_path(file_id, root_id)
             except GuangyapanRequestError:
@@ -162,12 +194,11 @@ class LibraryTree:
         )
 
 
-def load_library_tree(
+def _load_library_tree_once(
     client: Any,
     *,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> LibraryTree:
-    """Load a stable, fully paginated snapshot through parentId="*"."""
     items: list[dict[str, Any]] = []
     page = 0
     seen: set[str] = set()
@@ -176,8 +207,8 @@ def load_library_tree(
             parent_id="*",
             page=page,
             page_size=LIBRARY_SNAPSHOT_PAGE_SIZE,
-            order_by=0,
-            sort_type=0,
+            order_by=LIBRARY_SNAPSHOT_ORDER_BY,
+            sort_type=LIBRARY_SNAPSHOT_SORT_TYPE,
         )
         if not isinstance(batch, list) or any(
             not isinstance(item, dict) for item in batch
@@ -186,7 +217,7 @@ def load_library_tree(
         for item in batch:
             file_id = _entry_id(item)
             if file_id in seen:
-                raise GuangyapanRequestError("光鸭全库列表分页结果重复")
+                raise _SnapshotDriftError("光鸭全库列表分页结果重复")
             seen.add(file_id)
             items.append(item)
         consumed = page * LIBRARY_SNAPSHOT_PAGE_SIZE + len(batch)
@@ -194,7 +225,7 @@ def load_library_tree(
             progress_callback(consumed, int(total or 0))
         if not batch:
             if consumed < int(total or 0):
-                raise GuangyapanRequestError("光鸭全库列表分页不完整")
+                raise _SnapshotDriftError("光鸭全库列表分页不完整")
             break
         if consumed >= int(total or 0):
             break
@@ -202,4 +233,44 @@ def load_library_tree(
     return LibraryTree(tuple(items))
 
 
-__all__ = ["LIBRARY_SNAPSHOT_PAGE_SIZE", "LibraryTree", "load_library_tree"]
+def load_library_tree(
+    client: Any,
+    *,
+    progress_callback: Callable[[int, int], None] | None = None,
+    validate_root_ids: Sequence[str] = (),
+) -> LibraryTree:
+    """Load a stable, fully paginated snapshot through parentId="*", retrying on drift."""
+    roots = tuple(dict.fromkeys(validate_root_ids))
+    for attempt in range(1, LIBRARY_SNAPSHOT_MAX_ATTEMPTS + 1):
+        try:
+            tree = _load_library_tree_once(client, progress_callback=progress_callback)
+            for root_id in roots:
+                for _item, _relative in tree.subtree(root_id):
+                    pass
+            return tree
+        except _SnapshotDriftError as exc:
+            if attempt >= LIBRARY_SNAPSHOT_MAX_ATTEMPTS:
+                raise
+            delay = LIBRARY_SNAPSHOT_RETRY_DELAYS[
+                min(attempt - 1, len(LIBRARY_SNAPSHOT_RETRY_DELAYS) - 1)
+            ]
+            logger.warning(
+                "光鸭全库快照遇到并发波动，准备重试 attempt={}/{} delay={}s reason={}",
+                attempt,
+                LIBRARY_SNAPSHOT_MAX_ATTEMPTS,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+__all__ = [
+    "LIBRARY_SNAPSHOT_MAX_ATTEMPTS",
+    "LIBRARY_SNAPSHOT_ORDER_BY",
+    "LIBRARY_SNAPSHOT_PAGE_SIZE",
+    "LIBRARY_SNAPSHOT_RETRY_DELAYS",
+    "LIBRARY_SNAPSHOT_SORT_TYPE",
+    "LibraryTree",
+    "load_library_tree",
+]
