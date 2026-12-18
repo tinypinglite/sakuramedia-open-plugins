@@ -11,7 +11,6 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 | 光鸭云盘 | `sakuramedia_guangyapan_provider` | 接入光鸭云盘媒体库，提供文件浏览、影片导入、云添加下载、播放、缩略图和片段。[说明](sakuramedia_guangyapan_provider/README.md) |
 | SakuraMedia 更多影片 | `sakuramedia_new_more_movies` | 匿名抓取 JavDB 有码最新列表追新，并按 DMM 历史收藏榜分批补库，持续扩展影片列表。[说明](sakuramedia_new_more_movies/README.md) |
 | 按时长/番号特征/标签判定合集影片 | `sakuramedia_judge_collecttion_movie` | 按影片时长、番号前后缀特征与关联标签自动标记合集影片，不覆盖 App 内的手动判定。[说明](sakuramedia_judge_collecttion_movie/README.md) |
-| SakuraMedia 影片文案抓取与翻译 | `sakuramedia_movie_scrape_translate` | 从 DMM 抓取影片日文标题和简介，可选调用 OpenAI 兼容模型翻译成中文后写回影片。[说明](sakuramedia_movie_scrape_translate/README.md) |
 | SakuraMedia SubtitleCat 中文字幕 | `sakuramedia_subtitlecat` | 通过 SubtitleCat 为已有影片抓取中文字幕，支持手动单部抓取与每日定时处理已订阅影片。[说明](sakuramedia_subtitlecat/README.md) |
 | JavBus | `sakuramedia_javbus_metadata` | 按番号从 JavBus 提供影片元数据，并支持订阅演员影片列表全量/增量同步。[说明](sakuramedia_javbus_metadata/README.md) |
 | DMM / FANZA | `sakuramedia_dmm_metadata` | 按番号从 DMM / FANZA 的 GraphQL 目录提供影片元数据（含日文简介、封面与样张）。[说明](sakuramedia_dmm_metadata/README.md) |
