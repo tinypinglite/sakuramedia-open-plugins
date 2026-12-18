@@ -19,16 +19,46 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
 )
 
+try:
+    from src.plugins.provider_protocol import (
+        HttpUrlPlaybackSource,
+        PlaybackLanePolicy,
+        PlaybackResolvedUrl,
+    )
+except ImportError:
+    HttpUrlPlaybackSource = None  # type: ignore[assignment,misc]
+    PlaybackLanePolicy = None  # type: ignore[assignment,misc]
+    PlaybackResolvedUrl = None  # type: ignore[assignment,misc]
+
 from .cloud115 import Cloud115Client, Cloud115DirectUrl
 from .exceptions import (
     Cloud115AuthError,
     Cloud115Error,
     Cloud115NotFoundError,
     Cloud115RequestError,
+    safe_error_message,
 )
 
 _BROWSER_USER_AGENT = Cloud115Client.DEFAULT_USER_AGENT
 _DIRECT_URL_CACHE_TTL_SECONDS = 10 * 60
+_CLOUD115_PLAYBACK_LANE_POLICY = (
+    PlaybackLanePolicy(
+        max_concurrent_requests=1,
+        video_slice_bytes=16 * 1024 * 1024,
+        audio_slice_bytes=1 * 1024 * 1024,
+        cache_capacity_bytes=32 * 1024 * 1024,
+        graceful_drain_seconds=0.2,
+        rate_limit_backoff_seconds=3.0,
+        retry_delay_seconds=0.4,
+        max_attempts=3,
+        upstream_timeout_seconds=30.0,
+        idle_connection_timeout_seconds=15.0,
+        rate_limit_body_marker="115 pmt",
+        refresh_on_statuses=frozenset({401, 403, 410}),
+    )
+    if PlaybackLanePolicy is not None
+    else None
+)
 _PLAYBACK_ATTEMPT_QUERY_KEY = "playback_attempt_id"
 _ONE_RANGE = re.compile(r"^bytes=(?:\d+-\d*|\d*-\d+)$")
 _RELAY_HEADERS = frozenset(
@@ -127,6 +157,66 @@ class Cloud115Playback:
             media=media,
             pickcode=pickcode,
             context=context,
+        )
+
+    async def open_source(
+        self, *, media: MediaHandle, context: PlaybackContext
+    ) -> HttpUrlPlaybackSource:
+        pickcode = self._pickcode(media, operation="playback")
+        if context.resource_path:
+            raise _provider_error("playback", "source_not_found", "115 播放资源不存在")
+
+        async def resolve_url(force_refresh: bool) -> PlaybackResolvedUrl:
+            key = self._direct_key(
+                media=media,
+                pickcode=pickcode,
+                user_agent=_BROWSER_USER_AGENT,
+                attempt_id=None,
+            )
+            if force_refresh:
+                _CACHE.discard_direct(key)
+            try:
+                _, entry = await self._direct_entry(
+                    media=media,
+                    pickcode=pickcode,
+                    user_agent=_BROWSER_USER_AGENT,
+                    attempt_id=None,
+                )
+            except (ProviderOperationError, Cloud115Error) as exc:
+                cause = exc.__cause__
+                logger.warning(
+                    "115 播放直链解析失败 library_id={} media_id={} error_type={} reason={}",
+                    media.library.library_id,
+                    media.media_id,
+                    type(cause).__name__ if cause is not None else type(exc).__name__,
+                    safe_error_message(cause if cause is not None else exc),
+                )
+                raise
+            return PlaybackResolvedUrl(
+                url=entry.direct.url,
+                headers={
+                    "User-Agent": entry.direct.user_agent,
+                    "Referer": "https://115.com/",
+                },
+                expires_at=float(entry.direct.expires_at) if entry.direct.expires_at else None,
+                total_size=entry.direct.file_size_bytes or None,
+            )
+
+        identity = (
+            "cloud115",
+            self._credential_fingerprint,
+            media.library.library_id,
+            media.media_id,
+            pickcode,
+            media.file_size_bytes,
+            media.content_sha1 or (media.storage_ref or {}).get("sha1"),
+        )
+        return HttpUrlPlaybackSource(
+            identity=identity,
+            file_size=media.file_size_bytes if media.file_size_bytes > 0 else None,
+            content_type=None,
+            policy=_CLOUD115_PLAYBACK_LANE_POLICY,
+            resolve_url=resolve_url,
         )
 
     async def _redirect(

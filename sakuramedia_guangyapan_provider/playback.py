@@ -16,6 +16,17 @@ from starlette.responses import RedirectResponse, Response, StreamingResponse
 
 from src.plugins.provider_protocol import ProviderOperationError
 
+try:
+    from src.plugins.provider_protocol import (
+        HttpUrlPlaybackSource,
+        PlaybackLanePolicy,
+        PlaybackResolvedUrl,
+    )
+except ImportError:
+    HttpUrlPlaybackSource = None  # type: ignore[assignment,misc]
+    PlaybackLanePolicy = None  # type: ignore[assignment,misc]
+    PlaybackResolvedUrl = None  # type: ignore[assignment,misc]
+
 from .exceptions import (
     GuangyapanAuthError,
     GuangyapanError,
@@ -42,12 +53,26 @@ _DIRECT_URL_CACHE_TTL_SECONDS = 10 * 60
 _DIRECT_CACHE_LIMIT = 64
 _DIRECT_MAX_CONCURRENCY = 4
 _RETRYABLE_UPSTREAM_STATUSES = frozenset({403, 410})
+_GUANGYAPAN_PLAYBACK_LANE_POLICY = (
+    PlaybackLanePolicy(
+        max_concurrent_requests=2,
+        video_slice_bytes=16 * 1024 * 1024,
+        audio_slice_bytes=2 * 1024 * 1024,
+        cache_capacity_bytes=32 * 1024 * 1024,
+        graceful_drain_seconds=0.08,
+        idle_connection_timeout_seconds=5.0,
+        refresh_on_statuses=frozenset({403, 410}),
+    )
+    if PlaybackLanePolicy is not None
+    else None
+)
 
 
 @dataclass(slots=True)
 class _DirectEntry:
     url: str
     usable_until: float
+    expires_at: float = 0.0
     slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(_DIRECT_MAX_CONCURRENCY)
     )
@@ -68,7 +93,12 @@ class _PlaybackCache:
 
     def put(self, key: tuple[object, ...], url: str, duration_seconds: int) -> _DirectEntry:
         ttl = max(60, min(duration_seconds - 300, _DIRECT_URL_CACHE_TTL_SECONDS))
-        entry = _DirectEntry(url=url, usable_until=time.monotonic() + ttl)
+        expires_at = time.time() + max(60, duration_seconds - 300)
+        entry = _DirectEntry(
+            url=url,
+            usable_until=time.monotonic() + ttl,
+            expires_at=expires_at,
+        )
         self._direct[key] = entry
         self._direct.move_to_end(key)
         while len(self._direct) > _DIRECT_CACHE_LIMIT:
@@ -135,11 +165,61 @@ class GuangyapanPlayback:
             return RedirectResponse(entry.url, status_code=302)
         return await self._proxy(key=key, file_id=file_id, request=context.request)
 
-    async def _direct_entry(self, *, key: tuple[object, ...], file_id: str) -> _DirectEntry:
-        entry = _CACHE.get(key)
-        if entry is not None:
-            return entry
-        task = _CACHE.task_for(key)
+    async def open_source(self, *, media, context) -> HttpUrlPlaybackSource:
+        if context.resource_path not in {"", None}:
+            raise _provider_error("playback", "source_not_found", "光鸭播放资源不存在")
+        file_id = str((media.storage_ref or {}).get("file_id") or "")
+        if not file_id:
+            raise _provider_error("playback", "source_not_found", "光鸭媒体引用无效")
+        key = (
+            self._credential_fingerprint,
+            media.library.library_id,
+            media.media_id,
+            file_id,
+        )
+
+        async def resolve_url(force_refresh: bool) -> PlaybackResolvedUrl:
+            entry = await self._direct_entry(
+                key=key, file_id=file_id, force_refresh=force_refresh
+            )
+            return PlaybackResolvedUrl(
+                url=entry.url,
+                headers={"User-Agent": USER_AGENT},
+                expires_at=entry.expires_at or None,
+            )
+
+        identity = (
+            "guangyapan",
+            self._credential_fingerprint,
+            media.library.library_id,
+            media.media_id,
+            file_id,
+            media.file_size_bytes,
+            media.content_sha1,
+            getattr(media, "content_gcid", None) or (media.storage_ref or {}).get("gcid"),
+        )
+        return HttpUrlPlaybackSource(
+            identity=identity,
+            file_size=media.file_size_bytes if media.file_size_bytes > 0 else None,
+            content_type=None,
+            policy=_GUANGYAPAN_PLAYBACK_LANE_POLICY,
+            resolve_url=resolve_url,
+        )
+
+    async def _direct_entry(
+        self,
+        *,
+        key: tuple[object, ...],
+        file_id: str,
+        force_refresh: bool = False,
+    ) -> _DirectEntry:
+        if force_refresh:
+            _CACHE.discard(key)
+        else:
+            entry = _CACHE.get(key)
+            if entry is not None:
+                return entry
+        task = None if force_refresh else _CACHE.task_for(key)
         if task is None:
             task = asyncio.create_task(asyncio.to_thread(self._client.download_url, file_id))
             _CACHE.register_task(key, task)
@@ -152,7 +232,8 @@ class GuangyapanPlayback:
                 "playback", "unavailable", "光鸭直链解析失败", retryable=True
             ) from exc
         finally:
-            _CACHE.clear_task(key)
+            if _CACHE.task_for(key) is task:
+                _CACHE.clear_task(key)
         return _CACHE.put(key, url, duration_seconds)
 
     async def _proxy(self, *, key: tuple[object, ...], file_id: str, request) -> Response:

@@ -160,3 +160,91 @@ def test_proxy_refreshes_url_after_403(monkeypatch: pytest.MonkeyPatch) -> None:
     assert response.status_code == 206
     assert body == b"ok"
     assert client.calls == 2
+
+
+def test_open_source_configures_lane_and_force_refresh() -> None:
+    client = DirectClient()
+    playback = GuangyapanPlayback(client, credential_fingerprint="source-test")
+    media = SimpleNamespace(
+        storage_ref={"file_id": "2", "gcid": "abc"},
+        library=SimpleNamespace(library_id=7),
+        media_id=11,
+        file_size_bytes=100,
+        content_sha1=None,
+    )
+    ctx = SimpleNamespace(delivery="proxy", resource_path="", request=SimpleNamespace(method="GET", headers={}))
+
+    source = asyncio.run(playback.open_source(media=media, context=ctx))
+
+    assert source.policy.max_concurrent_requests == 2
+    assert source.policy.video_slice_bytes == 16 * 1024 * 1024
+    assert source.policy.audio_slice_bytes == 2 * 1024 * 1024
+    assert source.policy.cache_capacity_bytes == 32 * 1024 * 1024
+    assert source.policy.graceful_drain_seconds == 0.08
+    assert source.policy.idle_connection_timeout_seconds == 5.0
+    assert source.file_size == 100
+
+    first = asyncio.run(source.resolve_url(False))
+    cached = asyncio.run(source.resolve_url(False))
+    refreshed = asyncio.run(source.resolve_url(True))
+
+    assert first.url == cached.url == "https://cdn.example/1/2"
+    assert refreshed.url == "https://cdn.example/2/2"
+    assert client.calls == 2
+
+
+def test_open_source_sets_expires_at_content_gcid_and_isolates_force_refresh() -> None:
+    import threading
+    import time
+
+    started_first = threading.Event()
+    release_first = threading.Event()
+
+    class BlockingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self._lock = threading.Lock()
+
+        def download_url(self, file_id: str) -> tuple[str, int]:
+            with self._lock:
+                self.calls += 1
+                call_id = self.calls
+            if call_id == 1:
+                started_first.set()
+                release_first.wait(timeout=2.0)
+            return f"https://cdn.example/{call_id}/{file_id}", 21600
+
+    client = BlockingClient()
+    playback = GuangyapanPlayback(client, credential_fingerprint="source-race")
+    media = SimpleNamespace(
+        storage_ref={"file_id": "2", "gcid": "ref-gcid"},
+        library=SimpleNamespace(library_id=7),
+        media_id=11,
+        file_size_bytes=100,
+        content_sha1=None,
+        content_gcid="media-gcid",
+    )
+    ctx = SimpleNamespace(
+        delivery="proxy",
+        resource_path="",
+        request=SimpleNamespace(method="GET", headers={}),
+    )
+
+    async def run():
+        source = await playback.open_source(media=media, context=ctx)
+        assert source.identity[-1] == "media-gcid"
+        first_task = asyncio.create_task(source.resolve_url(False))
+        while not started_first.is_set():
+            await asyncio.sleep(0.005)
+        refreshed = await source.resolve_url(True)
+        release_first.set()
+        first = await first_task
+        return first, refreshed
+
+    before = time.time()
+    first, refreshed = asyncio.run(run())
+    assert first.url == "https://cdn.example/1/2"
+    assert refreshed.url == "https://cdn.example/2/2"
+    assert first.expires_at is not None and first.expires_at > before + 20000
+    assert refreshed.expires_at is not None and refreshed.expires_at > before + 20000
+    assert client.calls == 2

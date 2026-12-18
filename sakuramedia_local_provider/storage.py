@@ -47,6 +47,14 @@ from src.plugins.provider_protocol import (
     StorageSpaceUsage,
     ThumbnailGeneration,
 )
+try:
+    from src.plugins.provider_protocol import (
+        LocalFilePlaybackSource,
+        PlaybackLanePolicy,
+    )
+except ImportError:
+    LocalFilePlaybackSource = None  # type: ignore[assignment,misc]
+    PlaybackLanePolicy = None  # type: ignore[assignment,misc]
 from src.service.playback import media_metadata_probe_service
 
 from .common import (
@@ -106,6 +114,17 @@ _TERMINAL_STATES = frozenset({_STATE_FINALIZED, _STATE_ABORTED})
 _JOURNAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _JOURNAL_PRUNE_INTERVAL_SECONDS = 3600
 _PLAYBACK_CHUNK_SIZE = 1024 * 1024
+_LOCAL_PLAYBACK_LANE_POLICY = (
+    PlaybackLanePolicy(
+        max_concurrent_requests=2,
+        video_slice_bytes=16 * 1024 * 1024,
+        audio_slice_bytes=2 * 1024 * 1024,
+        cache_capacity_bytes=32 * 1024 * 1024,
+        graceful_drain_seconds=0.08,
+    )
+    if PlaybackLanePolicy is not None
+    else None
+)
 
 _VIDEO_SUFFIXES = frozenset(
     {
@@ -1622,13 +1641,40 @@ class LocalStorageProvider(TranslatedErrors):
             raise self._error(op, "unavailable", "storage.error.media_read_failed", retryable=True) from exc
 
     def _resolve_playback_file(self, media: MediaHandle) -> tuple[Path, int]:
+        path, st = self._resolve_playback_stat(media)
+        return path, st.st_size
+
+    def _resolve_playback_stat(self, media: MediaHandle) -> tuple[Path, os.stat_result]:
         path = self._media_path(media, operation="playback")
         try:
-            return path, path.stat(follow_symlinks=False).st_size
+            return path, path.stat(follow_symlinks=False)
         except OSError as exc:
             raise self._error(
                 "playback", "unavailable", "storage.error.media_read_error", retryable=True
             ) from exc
+
+    async def open_playback_source(
+        self, *, media: MediaHandle, context: PlaybackContext
+    ) -> LocalFilePlaybackSource:
+        if context.resource_path not in {"", None}:
+            raise self._error("playback", "unsupported", "storage.error.unsupported_subresource")
+        path, st = await asyncio.to_thread(self._resolve_playback_stat, media)
+        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return LocalFilePlaybackSource(
+            identity=(
+                "local",
+                media.media_id,
+                str(path),
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+            ),
+            file_path=path,
+            file_size=st.st_size,
+            content_type=media_type,
+            policy=_LOCAL_PLAYBACK_LANE_POLICY,
+        )
 
     async def handle_playback(self, *, media: MediaHandle, context: PlaybackContext) -> Response:
         if context.resource_path not in {"", None}:

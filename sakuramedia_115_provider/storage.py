@@ -1749,6 +1749,17 @@ class Cloud115StorageProvider:
                            safe_error_message(cause if cause is not None else exc))
             raise
 
+    async def open_playback_source(self, *, media: MediaHandle, context: PlaybackContext):
+        try:
+            return await self._playback.open_source(media=media, context=context)
+        except (ProviderOperationError, Cloud115Error) as exc:
+            cause = exc.__cause__
+            logger.warning("115 播放源初始化失败 library_id={} media_id={} error_type={} reason={}",
+                           self.library.library_id, media.media_id,
+                           type(cause).__name__ if cause is not None else type(exc).__name__,
+                           safe_error_message(cause if cause is not None else exc))
+            raise
+
     async def handle_merged_playback(
         self,
         *,

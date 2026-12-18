@@ -335,3 +335,32 @@ def test_resource_path_is_not_served(monkeypatch) -> None:
             )
         )
     assert error.value.code == "source_not_found"
+
+
+def test_open_source_configures_single_lane_and_force_refresh(monkeypatch) -> None:
+    FakeClient.download_user_agents.clear()
+    FakeClient.client_pace_webapi.clear()
+    monkeypatch.setattr(playback, "Cloud115Client", FakeClient)
+    player = playback.Cloud115Playback(device_cookie="open-source-cookie")
+
+    source = asyncio.run(
+        player.open_source(media=_media(101), context=_context(delivery="proxy"))
+    )
+
+    assert source.policy.max_concurrent_requests == 1
+    assert source.policy.video_slice_bytes == 16 * 1024 * 1024
+    assert source.policy.audio_slice_bytes == 1 * 1024 * 1024
+    assert source.policy.cache_capacity_bytes == 32 * 1024 * 1024
+    assert source.policy.graceful_drain_seconds == 0.2
+    assert source.policy.rate_limit_backoff_seconds == 3.0
+    assert source.policy.rate_limit_body_marker == "115 pmt"
+    assert source.policy.idle_connection_timeout_seconds == 15.0
+
+    first = asyncio.run(source.resolve_url(False))
+    cached = asyncio.run(source.resolve_url(False))
+    refreshed = asyncio.run(source.resolve_url(True))
+
+    assert first.url == cached.url == refreshed.url == "https://direct/file"
+    assert first.headers["Referer"] == "https://115.com/"
+    assert first.headers["User-Agent"] == Cloud115Client.DEFAULT_USER_AGENT
+    assert len(FakeClient.download_user_agents) == 2

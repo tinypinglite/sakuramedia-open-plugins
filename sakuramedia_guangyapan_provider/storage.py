@@ -1411,6 +1411,9 @@ class GuangyapanStorageProvider:
     async def handle_playback(self, *, media: MediaHandle, context):
         return await self._playback.handle(media=media, context=context)
 
+    async def open_playback_source(self, *, media: MediaHandle, context):
+        return await self._playback.open_source(media=media, context=context)
+
     async def handle_merged_playback(
         self,
         *,
