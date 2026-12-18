@@ -1,0 +1,21 @@
+{
+  "plugin_id": "sakuramedia_mgstage_metadata",
+  "display_name": "MGStage",
+  "display_name_i18n": {
+    "zh-CN": "MGStage",
+    "en": "MGStage"
+  },
+  "description": "按番号从 MGStage 提供影片元数据（覆盖 PRESTIGE 系列及素人独占作品，含日文简介与剧照）。",
+  "description_i18n": {
+    "zh-CN": "按番号从 MGStage 提供影片元数据（覆盖 PRESTIGE 系列及素人独占作品，含日文简介与剧照）。",
+    "en": "Provides movie metadata from MGStage by movie number, covering PRESTIGE and amateur exclusives with Japanese summaries and plot images."
+  },
+  "version": "0.1.0",
+  "host_api_version": 20,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "SakuraMedia",
+  "homepage": "https://github.com/tinypinglite/sakuramedia-open-plugins",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_mgstage_metadata.json"
+}

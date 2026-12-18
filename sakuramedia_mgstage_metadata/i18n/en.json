@@ -1,0 +1,9 @@
+{
+  "manifest.display_name": "MGStage",
+  "settings.timeout_seconds.title": "Request timeout (seconds)",
+  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 1.0 seconds",
+  "errors.invalid_response": "MGStage returned data that could not be recognized",
+  "errors.missing_required_fields": "MGStage data is missing the release date, duration, or cover",
+  "errors.request_failed": "MGStage request failed with HTTP {status}"
+}
