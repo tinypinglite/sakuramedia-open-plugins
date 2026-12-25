@@ -10,7 +10,7 @@
     "zh-CN": "按商品号从 FC2CMADB 镜像提供影片元数据。",
     "en": "Provides movie metadata from the FC2CMADB mirror by product number."
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "host_api_version": 20,
   "settings_model": "Settings",
   "requires_python": ">=3.10,<3.11",
