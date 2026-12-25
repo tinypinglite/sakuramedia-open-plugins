@@ -24,7 +24,7 @@ SakuraMedia 官方开源插件的源码仓库：源码公开，欢迎审阅和�
 
 ## 安装
 
-在 SakuraMedia 的「系统设置 → 插件」里从插件市场安装，或下载本仓 Releases 里的 zip 手动安装，安装后重启 API 和 APS 服务。
+在 SakuraMedia 的「系统设置 → 插件」里从插件市场安装，或下载本仓 Releases 里的 zip 手动安装，安装后重启服务。
 
 ## 目录结构
 

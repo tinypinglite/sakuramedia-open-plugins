@@ -1,8 +1,8 @@
 {
   "manifest.display_name": "JAV321",
   "settings.timeout_seconds.title": "Request timeout (seconds)",
-  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
-  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 2 seconds",
+  "settings.min_request_interval_seconds.title": "Request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Minimum interval between requests; defaults to 2 seconds",
   "errors.invalid_response": "JAV321 returned data that could not be recognized",
   "errors.missing_required_fields": "The JAV321 page is missing the release date, duration, or cover"
 }

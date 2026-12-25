@@ -396,8 +396,10 @@ class Jav321MetadataSource:
                 self._unpadded_plot_dirs.pop(next(iter(self._unpadded_plot_dirs)))
             self._unpadded_plot_dirs[dir_key] = None
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        if self.rate_limiter is not None:
+    def _request(
+        self, method: str, url: str, *, rate_limit: bool = True, **kwargs: Any
+    ) -> httpx.Response:
+        if rate_limit and self.rate_limiter is not None:
             self.rate_limiter.wait()
         headers = {**_HEADERS, **kwargs.pop("headers", {})}
         return self.client.request(
@@ -482,7 +484,9 @@ class Jav321MetadataSource:
         for index, (candidate_url, is_unpadded) in enumerate(candidates):
             has_next = index + 1 < len(candidates)
             try:
-                response = self._request("GET", candidate_url, headers=headers)
+                response = self._request(
+                    "GET", candidate_url, rate_limit=False, headers=headers
+                )
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 if has_next and exc.response.status_code == 404:

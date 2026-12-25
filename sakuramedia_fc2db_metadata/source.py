@@ -331,8 +331,10 @@ class Fc2DbMetadataSource:
             timeout=timeout_seconds, follow_redirects=True
         )
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        if self.rate_limiter is not None:
+    def _request(
+        self, method: str, url: str, *, rate_limit: bool = True, **kwargs: Any
+    ) -> httpx.Response:
+        if rate_limit and self.rate_limiter is not None:
             self.rate_limiter.wait()
         headers = {**_HEADERS, **kwargs.pop("headers", {})}
         response = self.client.request(
@@ -391,7 +393,9 @@ class Fc2DbMetadataSource:
             if image_ref.referer
             else dict(_HEADERS)
         )
-        response = self._request("GET", image_ref.url, headers=headers)
+        response = self._request(
+            "GET", image_ref.url, rate_limit=False, headers=headers
+        )
         response.raise_for_status()
         if not response.content:
             raise Fc2DbError("empty image")

@@ -1,8 +1,8 @@
 {
   "manifest.display_name": "MGStage",
   "settings.timeout_seconds.title": "请求超时（秒）",
-  "settings.min_request_interval_seconds.title": "APS 请求间隔（秒）",
-  "settings.min_request_interval_seconds.description": "仅在 APS 进程内生效，默认 1.0 秒",
+  "settings.min_request_interval_seconds.title": "请求间隔（秒）",
+  "settings.min_request_interval_seconds.description": "最小请求间隔，默认 1.0 秒",
   "errors.invalid_response": "MGStage 返回了无法识别的数据",
   "errors.missing_required_fields": "MGStage 数据缺少发行日期、时长或封面",
   "errors.request_failed": "MGStage 请求失败，HTTP {status}"

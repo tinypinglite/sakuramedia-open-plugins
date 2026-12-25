@@ -18,7 +18,7 @@ JavLibrary 页面没有剧情简介和系列字段，因此 `summary` 为空、`
 
 ## 安装
 
-将插件根目录打包为 zip（压缩包根目录需包含 `manifest.json`），从 SakuraMedia 的「系统设置 → 插件」安装并启用，然后重启 API 和 APS 服务。
+将插件根目录打包为 zip（压缩包根目录需包含 `manifest.json`），从 SakuraMedia 的「系统设置 → 插件」安装并启用，然后重启服务。
 
 ## 配置
 

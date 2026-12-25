@@ -17,12 +17,12 @@
 ## 配置
 
 - `timeout_seconds`：单次请求超时，默认 20 秒。
-- `min_request_interval_seconds`：APS 进程内的最小请求间隔，默认 2 秒。
+- `min_request_interval_seconds`：最小请求间隔，默认 2 秒（图片下载不计入）。
 
 ## 安装
 
 把仓库根目录打包为 zip（根目录包含 `manifest.json`），从 SakuraMedia
-「系统设置 → 插件」安装并启用，然后重启 API 和 APS 服务。
+「系统设置 → 插件」安装并启用，然后重启服务。
 
 ## License
 

@@ -1,23 +1,10 @@
-"""APS process request-interval limiter."""
+"""Request-interval limiter."""
 
 from __future__ import annotations
 
-import os
-import sys
 import threading
 import time
 from collections.abc import Callable
-
-
-def is_aps_process() -> bool:
-    override = os.environ.get("SAKURAMEDIA_FC2CMADB_RATE_LIMIT")
-    if override is not None:
-        return override.strip().lower() not in {"0", "false", "no", "off"}
-    args = [part.lower() for part in sys.argv]
-    if "aps" in args:
-        return True
-    command = " ".join(args)
-    return "src.start.commands aps" in command or command.endswith(" aps")
 
 
 class RateLimiter:

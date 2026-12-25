@@ -13,7 +13,7 @@
 
 ## 安装
 
-将插件根目录直接打成 zip，根目录需要包含 `manifest.json`，然后从 SakuraMedia 的插件管理页安装并启用。安装或更新后重启 API 和 APS 服务。
+将插件根目录直接打成 zip，根目录需要包含 `manifest.json`，然后从 SakuraMedia 的插件管理页安装并启用。安装或更新后重启服务。
 
 ## 使用
 
@@ -53,7 +53,7 @@ uv run python -m src.start.commands aps fetch-subscribed-subtitlecat
 }
 ```
 
-保存后需重启 api 与 aps（或整个容器）才会生效。
+保存后需重启服务（或整个容器）才会生效。
 
 `release_age_months` 控制定时任务的停止窗口：影片已经成功抓取过，且发布时间早于或等于当前时间往前推 N 个日历月时跳过；未抓取过、没有发布时间或仍在窗口内的影片继续处理。
 

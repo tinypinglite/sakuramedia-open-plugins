@@ -37,6 +37,6 @@ def test_settings_default_interval_and_localized_title() -> None:
 
     assert settings.min_request_interval_seconds == 3.0
     assert prop["title_i18n"] == {
-        "zh-CN": "APS 请求间隔（秒）",
-        "en": "APS request interval (seconds)",
+        "zh-CN": "请求间隔（秒）",
+        "en": "Request interval (seconds)",
     }

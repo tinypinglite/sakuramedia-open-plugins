@@ -10,8 +10,8 @@ from pathlib import Path
 class SubtitleCatFetchState:
     """记录影片是否完成过一次 SubtitleCat 抓取。
 
-    状态放在宿主托管的插件 data 目录中。SQLite 自带事务和跨进程锁，适合
-    API/APS 进程在手动任务与定时任务偶尔并行时安全地更新同一份状态。
+    状态放在宿主托管的插件 data 目录中。SQLite 自带事务和锁，适合
+    手动任务与定时任务偶尔并行时安全地更新同一份状态。
     """
 
     def __init__(self, database_path: Path) -> None:

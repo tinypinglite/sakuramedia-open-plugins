@@ -14,7 +14,7 @@ from src.plugins import (
 )
 
 from .plugin_paths import plugin_root
-from .rate_limit import RateLimiter, is_aps_process
+from .rate_limit import RateLimiter
 from .settings import Settings
 from .source import Fc2MetadataSource
 from .translations import text_map
@@ -42,11 +42,7 @@ PROVIDED_FIELDS = frozenset(
 
 def register(context: PluginContext) -> PluginRegistration:
     settings = Settings.model_validate(dict(context.settings))
-    rate_limiter = (
-        RateLimiter(settings.min_request_interval_seconds)
-        if is_aps_process()
-        else None
-    )
+    rate_limiter = RateLimiter(settings.min_request_interval_seconds)
     source = Fc2MetadataSource(
         data_dir=context.data_dir,
         timeout_seconds=settings.timeout_seconds,

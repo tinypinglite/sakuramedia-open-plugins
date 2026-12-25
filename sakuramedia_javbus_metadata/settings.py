@@ -34,8 +34,8 @@ class Settings(BaseModel):
         default=3.0,
         ge=0.5,
         le=60.0,
-        title="APS 请求间隔（秒）",
-        description="仅在 APS 进程内生效，默认 3 秒",
+        title="请求间隔（秒）",
+        description="最小请求间隔，默认 3 秒",
         json_schema_extra={
             "title_i18n": text_map(
                 "settings.min_request_interval_seconds.title"

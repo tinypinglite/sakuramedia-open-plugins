@@ -14,7 +14,7 @@ from src.plugins import (
 
 from .actor_sync import JavbusActorMovieSource, JavbusActorStateStore
 from .javbus import JavBusMetadataSource
-from .rate_limit import RateLimiter, is_aps_process
+from .rate_limit import RateLimiter
 from .settings import Settings
 from .translations import text_map
 from .plugin_paths import plugin_root
@@ -30,11 +30,7 @@ VERSION = MANIFEST["version"]
 
 def register(context: PluginContext) -> PluginRegistration:
     settings = Settings.model_validate(dict(context.settings))
-    rate_limiter = (
-        RateLimiter(settings.min_request_interval_seconds)
-        if is_aps_process()
-        else None
-    )
+    rate_limiter = RateLimiter(settings.min_request_interval_seconds)
     source = JavBusMetadataSource(
         data_dir=context.data_dir,
         timeout_seconds=settings.timeout_seconds,

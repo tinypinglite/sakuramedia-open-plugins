@@ -274,8 +274,10 @@ class Fc2MetadataSource:
             timeout=timeout_seconds, follow_redirects=True
         )
 
-    def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
-        if self.rate_limiter is not None:
+    def _request(
+        self, method: str, url: str, *, rate_limit: bool = True, **kwargs
+    ) -> httpx.Response:
+        if rate_limit and self.rate_limiter is not None:
             self.rate_limiter.wait()
         headers = {**_HEADERS, **kwargs.pop("headers", {})}
         response = self.client.request(
@@ -334,6 +336,7 @@ class Fc2MetadataSource:
         response = self._request(
             "GET",
             image_ref.url,
+            rate_limit=False,
             headers={**_HEADERS, "Referer": referer},
         )
         response.raise_for_status()

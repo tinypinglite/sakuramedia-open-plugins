@@ -1,8 +1,8 @@
 {
   "manifest.display_name": "DMM / FANZA",
   "settings.timeout_seconds.title": "Request timeout (seconds)",
-  "settings.min_request_interval_seconds.title": "APS request interval (seconds)",
-  "settings.min_request_interval_seconds.description": "Only enforced inside the APS process; defaults to 0.5 seconds",
+  "settings.min_request_interval_seconds.title": "Request interval (seconds)",
+  "settings.min_request_interval_seconds.description": "Minimum interval between requests; defaults to 0.5 seconds",
   "errors.invalid_response": "DMM / FANZA returned data that could not be recognized",
   "errors.missing_movie": "DMM / FANZA does not have this movie number",
   "errors.missing_required_fields": "DMM / FANZA data is missing the release date or duration",

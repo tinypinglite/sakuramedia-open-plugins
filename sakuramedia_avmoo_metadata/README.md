@@ -22,7 +22,7 @@ The host must support the `catalog.metadata_source` plugin extension point and t
 
 ## Installation
 
-In SakuraMedia, go to "System Settings → Plugins → Plugin Market", search for AVMOO, install, and enable it. Alternatively, zip the plugin root directory (with `manifest.json` at the root) and upload it via "Install Plugin". Restart the API and APS services after installation.
+In SakuraMedia, go to "System Settings → Plugins → Plugin Market", search for AVMOO, install, and enable it. Alternatively, zip the plugin root directory (with `manifest.json` at the root) and upload it via "Install Plugin". Restart the service after installation.
 
 ## Configuration
 
@@ -35,9 +35,9 @@ In SakuraMedia, go to "System Settings → Plugins → Plugin Market", search fo
 }
 ```
 
-- `metadata_language`: `auto` (default) follows the host's current request/task language (`zh-CN` / `en`); it can also be pinned to `zh-CN`, `en`, or `ja`. It only affects metadata delivered on new imports or manual refreshes and never rewrites existing movies. Restart the API and APS services after changing it.
+- `metadata_language`: `auto` (default) follows the host's current request/task language (`zh-CN` / `en`); it can also be pinned to `zh-CN`, `en`, or `ja`. It only affects metadata delivered on new imports or manual refreshes and never rewrites existing movies. Restart the service after changing it.
 - `timeout_seconds`: timeout for a single request, in seconds. Default: 20.
-- `min_request_interval_seconds`: minimum interval between AVMOO API requests inside APS, in seconds. Default: 1 second; the API process does not apply this rate limit.
+- `min_request_interval_seconds`: minimum interval between AVMOO API requests, in seconds. Default: 1 second.
 - `actor_movies_lookback_days`: lookback window for incremental subscribed-actor movie sync, in days. Default: 30.
 
 ## Source notes

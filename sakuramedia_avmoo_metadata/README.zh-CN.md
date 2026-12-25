@@ -22,7 +22,7 @@
 
 ## 安装
 
-在 SakuraMedia 的「系统设置 → 插件 → 插件市场」搜索 AVMOO 安装并启用；也可以将插件根目录打包为 zip（根目录包含 `manifest.json`），从「安装插件」上传。安装后重启 API 和 APS 服务。
+在 SakuraMedia 的「系统设置 → 插件 → 插件市场」搜索 AVMOO 安装并启用；也可以将插件根目录打包为 zip（根目录包含 `manifest.json`），从「安装插件」上传。安装后重启服务。
 
 ## 配置
 
@@ -35,9 +35,9 @@
 }
 ```
 
-- `metadata_language`：`auto`（默认）跟随宿主当前请求/任务语言（`zh-CN` / `en`）；也可固定为 `zh-CN`、`en` 或 `ja`。只影响新导入或手动刷新时交付的元数据，不会回改已有影片；修改后需重启 API 和 APS 服务。
+- `metadata_language`：`auto`（默认）跟随宿主当前请求/任务语言（`zh-CN` / `en`）；也可固定为 `zh-CN`、`en` 或 `ja`。只影响新导入或手动刷新时交付的元数据，不会回改已有影片；修改后需重启服务。
 - `timeout_seconds`：单次请求超时（秒），默认 20。
-- `min_request_interval_seconds`：APS 内 AVMOO 接口请求最小间隔（秒），默认 1 秒；API 进程不启用该限速。
+- `min_request_interval_seconds`：AVMOO 接口请求最小间隔（秒），默认 1 秒。
 - `actor_movies_lookback_days`：演员影片增量同步回溯天数，默认 30。
 
 ## 来源说明
