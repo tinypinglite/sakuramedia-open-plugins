@@ -63,8 +63,9 @@ def test_flat_snapshot_request_count_is_page_based_not_directory_based() -> None
     ]
 
     assert len(files) == 1500
-    assert len(client.calls) == 3
+    assert len(client.calls) == 30
     assert {call[0] for call in client.calls} == {"*"}
+    assert {call[2] for call in client.calls} == {100}
     assert tree.relative_path("f0", MEDIA_ROOT) == "d0/f0.mp4"
 
 
@@ -179,13 +180,16 @@ def test_load_library_tree_retries_on_duplicate_page_id(monkeypatch) -> None:
         def __init__(self) -> None:
             self.attempts = 0
 
-        def list_files(self, *, parent_id="", page=0, page_size=1000, **_kwargs):
+        def list_files(self, *, parent_id="", page=0, page_size=100, **_kwargs):
             if page == 0:
                 self.attempts += 1
             if self.attempts == 1:
                 if page == 0:
-                    return ([{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(1000)], 1001)
-                return ([{"fileId": "f999", "fileName": "999", "resType": 1, "parentId": ""}], 1001)
+                    return (
+                        [{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(100)],
+                        101,
+                    )
+                return ([{"fileId": "f99", "fileName": "99", "resType": 1, "parentId": ""}], 101)
             return ([{"fileId": "f1", "fileName": "1", "resType": 1, "parentId": ""}], 1)
 
     client = FlakyDuplicateClient()
@@ -271,3 +275,111 @@ def test_load_library_tree_does_not_retry_parent_chain_cycle(monkeypatch) -> Non
         load_library_tree(client, validate_root_ids=("root",))
     assert client.attempts == 1
     assert sleeps == []
+
+
+def test_flat_snapshot_fails_fast_when_server_caps_page_size_below_request(monkeypatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(library_tree_mod.time, "sleep", sleeps.append)
+
+    class CappedClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_files(self, **_kwargs):
+            self.calls += 1
+            return (
+                [{"fileId": f"f{i}", "fileName": f"{i}.mp4", "resType": 1, "parentId": ""} for i in range(50)],
+                120,
+            )
+
+    client = CappedClient()
+    with pytest.raises(GuangyapanRequestError, match="低于请求上限"):
+        load_library_tree(client)
+    assert client.calls == 1
+    assert sleeps == []
+
+
+def test_flat_snapshot_retries_tail_page_shortfall_as_drift(monkeypatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(library_tree_mod.time, "sleep", sleeps.append)
+
+    class TailDriftClient:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def list_files(self, *, page=0, page_size=100, **_kwargs):
+            if page == 0:
+                self.attempts += 1
+            if self.attempts == 1:
+                if page == 0:
+                    return (
+                        [{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(100)],
+                        120,
+                    )
+                return (
+                    [{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(100, 119)],
+                    120,
+                )
+            if page == 0:
+                return (
+                    [{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(100)],
+                    119,
+                )
+            return (
+                [{"fileId": f"f{i}", "fileName": f"{i}", "resType": 1, "parentId": ""} for i in range(100, 119)],
+                119,
+            )
+
+    client = TailDriftClient()
+    tree = load_library_tree(client)
+    assert client.attempts == 2
+    assert len(tree.items) == 119
+    assert sleeps == [0.5]
+
+
+def test_flat_snapshot_res_type_1_descendant_files_and_missing_full_parent_ids(monkeypatch) -> None:
+    monkeypatch.setattr(library_tree_mod.time, "sleep", lambda _s: None)
+    seen_res_types: list[int | None] = []
+
+    class FilesOnlyClient:
+        def __init__(self, entries: list[dict[str, Any]]) -> None:
+            self.entries = entries
+            self.attempts = 0
+
+        def list_files(self, *, page=0, page_size=100, res_type=None, **_kwargs):
+            if page == 0:
+                self.attempts += 1
+            seen_res_types.append(res_type)
+            start = page * page_size
+            return self.entries[start : start + page_size], len(self.entries)
+
+    client = FilesOnlyClient(
+        [
+            # 账号根目录散落文件：光鸭 protobuf JSON 会省略 parentId 和 fullParentIds
+            {"fileId": "f-root", "fileName": "readme.txt", "resType": 1},
+            {
+                "fileId": "f-in",
+                "fileName": "in.mp4",
+                "resType": 1,
+                "parentId": "sub",
+                "fullParentIds": f"{MEDIA_ROOT}/jav/sub/",
+            },
+            {
+                "fileId": "f-out",
+                "fileName": "out.mp4",
+                "resType": 1,
+                "parentId": "dl",
+                "fullParentIds": "500/dl/",
+            },
+        ]
+    )
+    tree = load_library_tree(client, validate_root_ids=(MEDIA_ROOT,), res_type=1)
+    assert seen_res_types == [1]
+    assert [item["fileId"] for item in tree.descendant_files(MEDIA_ROOT)] == ["f-in"]
+
+    missing_fp_client = FilesOnlyClient(
+        [{"fileId": "f-no-fp", "fileName": "x.mp4", "resType": 1, "parentId": "sub"}]
+    )
+    with pytest.raises(GuangyapanRequestError, match="fullParentIds"):
+        load_library_tree(missing_fp_client, validate_root_ids=(MEDIA_ROOT,), res_type=1)
+    assert missing_fp_client.attempts == LIBRARY_SNAPSHOT_MAX_ATTEMPTS

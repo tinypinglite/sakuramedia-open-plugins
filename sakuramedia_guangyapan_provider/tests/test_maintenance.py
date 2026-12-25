@@ -180,11 +180,20 @@ def test_cleanup_deletes_only_topmost_empty_directories(client: FakeClient) -> N
 
 def test_cleanup_keeps_media_root_even_when_empty(client: FakeClient) -> None:
     client.tree = {MEDIA_ROOT: []}
+    list_calls = 0
+    orig_list = client.list_files
 
+    def counting_list(*args, **kwargs):
+        nonlocal list_calls
+        list_calls += 1
+        return orig_list(*args, **kwargs)
+
+    client.list_files = counting_list  # type: ignore[method-assign]
     stats = cleanup_empty_media_dirs(None, {"confirm": True})
 
     assert client.deleted == []
     assert stats["deleted_directories"] == 0
+    assert list_calls == 1
 
 
 def test_cleanup_sees_empty_directory_after_large_first_page(

@@ -158,6 +158,11 @@ def cleanup_empty_media_dirs(reporter: Any | None, params: dict[str, Any] | None
                     validate_root_ids=(media_root_id,),
                 )
                 before_empty, nested_skipped = before.empty_directory_summary(media_root_id)
+                if not before_empty:
+                    stats["scanned_directories"] += before.directory_count(media_root_id)
+                    stats["skipped_directories"] += nested_skipped
+                    progress(summary=stats, force=True)
+                    continue
                 progress(text="复核空目录", detail="正在读取第二份媒体库快照", force=True)
                 after = load_library_tree(
                     client,

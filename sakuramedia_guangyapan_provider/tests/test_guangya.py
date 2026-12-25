@@ -225,3 +225,66 @@ def test_cloud_create_task_passes_file_indexes_and_maps_353(client_factory) -> N
     with pytest.raises(GuangyapanCloudFileViolation):
         client.cloud_create_task(magnet, parent_id="42")
     client.close()
+
+
+def test_all_entries_clamps_page_size_to_100_and_rejects_short_page(client_factory) -> None:
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRequestError
+    from sakuramedia_guangyapan_provider.guangya import MAX_LIST_PAGE_SIZE
+
+    requested_pages: list[tuple[int, int]] = []
+    all_items = [{"fileId": str(i), "fileName": f"{i}.mp4", "resType": 1} for i in range(250)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        page = body["page"]
+        page_size = body["pageSize"]
+        requested_pages.append((page, page_size))
+        start = page * page_size
+        return httpx.Response(
+            200,
+            json={"msg": "success", "data": {"list": all_items[start : start + page_size], "total": 250}},
+        )
+
+    client = client_factory(handler)
+    collected = list(client.all_entries(parent_id="dir-1", page_size=1000))
+    assert len(collected) == 250
+    assert requested_pages == [(0, MAX_LIST_PAGE_SIZE), (1, MAX_LIST_PAGE_SIZE), (2, MAX_LIST_PAGE_SIZE)]
+    client.close()
+
+    def short_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"msg": "success", "data": {"list": all_items[:50], "total": 120}},
+        )
+
+    short_client = client_factory(short_handler)
+    yielded_before_error: list[dict] = []
+    with pytest.raises(GuangyapanRequestError, match="低于请求上限"):
+        for item in short_client.all_entries(parent_id="dir-1", page_size=1000):
+            yielded_before_error.append(item)
+    assert yielded_before_error == []
+    short_client.close()
+
+    # 小目录服务端封顶（total=80 但每页只给 50）：探下一页非空应直接报错且不产出残缺批次
+    def small_capped_handler(request: httpx.Request) -> httpx.Response:
+        page = json.loads(request.content)["page"]
+        chunk = all_items[:50] if page == 0 else all_items[50:80]
+        return httpx.Response(200, json={"msg": "success", "data": {"list": chunk, "total": 80}})
+
+    capped_client = client_factory(small_capped_handler)
+    yielded_small: list[dict] = []
+    with pytest.raises(GuangyapanRequestError, match="低于请求上限"):
+        for item in capped_client.all_entries(parent_id="dir-1", page_size=100):
+            yielded_small.append(item)
+    assert yielded_small == []
+    capped_client.close()
+
+    # 尾页并发删减（total 瞬时偏大 1，下一页为空）：应正常完成不误报
+    def tail_drift_handler(request: httpx.Request) -> httpx.Response:
+        page = json.loads(request.content)["page"]
+        chunk = all_items[:19] if page == 0 else []
+        return httpx.Response(200, json={"msg": "success", "data": {"list": chunk, "total": 20}})
+
+    drift_client = client_factory(tail_drift_handler)
+    assert len(list(drift_client.all_entries(parent_id="dir-1", page_size=100))) == 19
+    drift_client.close()

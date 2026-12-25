@@ -65,7 +65,12 @@ from .exceptions import (
     GuangyapanRequestError,
     safe_error_message,
 )
-from .guangya import GuangyapanClient
+from .guangya import (
+    MAX_LIST_PAGE_SIZE,
+    GuangyapanClient,
+    ListPageLimitError,
+    iter_list_pages,
+)
 from .journal import OperationJournal
 from .library_tree import load_library_tree
 from .merged_mp4 import Mp4MergeError
@@ -320,6 +325,19 @@ class _GuangyapanTransferSource:
         return None
 
 
+_LOCAL_IMPORT_SCAN_MAX_REQUESTS = 50
+
+
+def _browse_next_cursor(
+    items: list[JsonObject], *, page: int, limit: int, total: Any
+) -> str | None:
+    target_total = int(total or 0)
+    consumed = page * limit + len(items)
+    if items and len(items) < limit and target_total - page * limit > limit:
+        raise GuangyapanRequestError("光鸭目录浏览单页返回数量低于请求上限")
+    return str(page + 1) if len(items) >= limit and consumed < target_total else None
+
+
 class GuangyapanConnectionOperations:
     """光鸭存储连接级操作：目录浏览、空间用量与登录连通性诊断。"""
 
@@ -343,19 +361,21 @@ class GuangyapanConnectionOperations:
                 raise ValueError
         except (TypeError, ValueError) as exc:
             raise _error("browse", "invalid_config", "浏览游标无效") from exc
+        effective_limit = min(limit, MAX_LIST_PAGE_SIZE)
         try:
             with GuangyapanClient(self._refresh_token) as client:
                 items, total = client.list_files(
-                    parent_id=parent_id, page=page, page_size=limit
+                    parent_id=parent_id, page=page, page_size=effective_limit
                 )
+            next_cursor = _browse_next_cursor(
+                items, page=page, limit=effective_limit, total=total
+            )
         except GuangyapanError as exc:
             raise _cloud_error("browse", exc) from exc
         entries = tuple(
             GuangyapanStorageProvider._browse_entry(item, parent_id=parent_id)
             for item in items
         )
-        consumed = page * limit + len(items)
-        next_cursor = str(page + 1) if items and consumed < total else None
         return BrowsePage(entries=entries, next_cursor=next_cursor)
 
     def get_space_usage(self) -> StorageSpaceUsage | None:
@@ -609,17 +629,19 @@ class GuangyapanStorageProvider:
         except (TypeError, ValueError) as exc:
             raise _error("browse", "invalid_config", "浏览游标无效") from exc
 
+        effective_limit = min(limit, MAX_LIST_PAGE_SIZE)
         try:
             items, total = self._client.list_files(
-                parent_id=parent_id, page=page, page_size=limit
+                parent_id=parent_id, page=page, page_size=effective_limit
+            )
+            next_cursor = _browse_next_cursor(
+                items, page=page, limit=effective_limit, total=total
             )
         except GuangyapanError as exc:
             self._log_failure("browse", exc, parent_id)
             raise _cloud_error("browse", exc) from exc
 
         entries = tuple(self._browse_entry(item, parent_id=parent_id) for item in items)
-        consumed = page * limit + len(items)
-        next_cursor = str(page + 1) if items and consumed < total else None
         return BrowsePage(entries=entries, next_cursor=next_cursor)
 
     @staticmethod
@@ -668,18 +690,27 @@ class GuangyapanStorageProvider:
                 return (self._import_file(detail, relative_path=str(detail.get("fileName") or "")),)
             directory_id = _dir_ref(source_ref)
             reporter.start("扫描目录")
-            tree = load_library_tree(
-                self._client,
-                progress_callback=lambda current, _total: reporter.tick(current, 0),
-                validate_root_ids=(directory_id,),
-            )
+            local_files = self._scan_import_dir_local(directory_id, reporter=reporter)
+            if local_files is None:
+                logger.info(
+                    "光鸭导入目录超过局部递归预算，回落全库快照 library_id={} dir_id={} limit={}",
+                    self.library.library_id,
+                    directory_id,
+                    _LOCAL_IMPORT_SCAN_MAX_REQUESTS,
+                )
+                tree = load_library_tree(
+                    self._client,
+                    progress_callback=lambda current, _total: reporter.tick(current, 0),
+                    validate_root_ids=(directory_id,),
+                )
+                local_files = [
+                    self._import_file(item, relative_path=relative)
+                    for item, relative in tree.subtree(directory_id)
+                    if item.get("resType") != 2 and _is_importable(item)
+                ]
             files = tuple(
                 sorted(
-                    (
-                        self._import_file(item, relative_path=relative)
-                        for item, relative in tree.subtree(directory_id)
-                        if item.get("resType") != 2 and _is_importable(item)
-                    ),
+                    local_files,
                     key=lambda item: (item.relative_path.casefold(), item.relative_path),
                 )
             )
@@ -688,6 +719,55 @@ class GuangyapanStorageProvider:
         except GuangyapanError as exc:
             self._log_failure("scan_import_source", exc, "")
             raise _cloud_error("scan_import_source", exc) from exc
+
+    def _scan_import_dir_local(
+        self,
+        directory_id: str,
+        *,
+        reporter: _ScanReporter,
+    ) -> list[ImportFile] | None:
+        """优先按目标目录递归遍历；超过请求预算时返回 None 回落全库快照。"""
+        files: list[ImportFile] = []
+        stack: list[tuple[str, str]] = [(directory_id, "")]
+        visited: set[str] = set()
+        requests = 0
+        checked = 0
+        while stack:
+            current_dir_id, prefix = stack.pop()
+            if current_dir_id in visited:
+                continue
+            visited.add(current_dir_id)
+            remaining = _LOCAL_IMPORT_SCAN_MAX_REQUESTS - requests
+            if remaining <= 0:
+                return None
+            requests += 1
+            try:
+                for page_index, batch in enumerate(
+                    iter_list_pages(
+                        self._client,
+                        parent_id=current_dir_id,
+                        page_size=MAX_LIST_PAGE_SIZE,
+                        max_pages=remaining,
+                    )
+                ):
+                    if page_index > 0:
+                        requests += 1
+                    for item in batch:
+                        if not isinstance(item, dict):
+                            continue
+                        checked += 1
+                        name = str(item.get("fileName") or "")
+                        relative = f"{prefix}/{name}" if prefix and name else (name or prefix)
+                        if item.get("resType") == 2:
+                            child_id = str(item.get("fileId") or "").strip()
+                            if child_id and child_id not in visited:
+                                stack.append((child_id, relative))
+                        elif _is_importable(item):
+                            files.append(self._import_file(item, relative_path=relative))
+                    reporter.tick(checked, len(files))
+            except ListPageLimitError:
+                return None
+        return files
 
     def validate_import_source(
         self, *, source_ref: JsonObject, source_disposition: str
@@ -1318,19 +1398,15 @@ class GuangyapanStorageProvider:
         return not bool(detail)
 
     def _file_in_recycle_bin(self, file_id: str) -> bool:
-        page = 0
-        while True:
-            items, total = self._client.list_files(
-                dir_type=4,
-                page=page,
-                page_size=1000,
-            )
+        for items in iter_list_pages(
+            self._client,
+            dir_type=4,
+            page_size=MAX_LIST_PAGE_SIZE,
+            label="回收站列表",
+        ):
             if any(str(item.get("fileId") or "") == file_id for item in items):
                 return True
-            consumed = page * 1000 + len(items)
-            if not items or consumed >= total:
-                return False
-            page += 1
+        return False
 
     def _delete_files_permanently(self, operation: str, file_ids: list[str]) -> None:
         """两步永久删除（`delete_file` → 回收站 → 对同一 ID 再删一次）；见 endpoints.md §5.4。"""
@@ -1654,11 +1730,12 @@ class GuangyapanStorageProvider:
             tree = load_library_tree(
                 self._client,
                 validate_root_ids=(self._media_root_id,),
+                res_type=1,
             )
             return {
                 str(item.get("fileId"))
-                for item in tree.subtree_items(self._media_root_id)
-                if item.get("fileId") and item.get("resType") != 2
+                for item in tree.descendant_files(self._media_root_id)
+                if item.get("fileId")
             }
         except GuangyapanError as exc:
             self._log_failure("scan_managed_media_ref_keys", exc, self._media_root_id)
@@ -1674,11 +1751,12 @@ class GuangyapanStorageProvider:
             tree = load_library_tree(
                 self._client,
                 validate_root_ids=(directory_id,),
+                res_type=1,
             )
             return tuple(
                 _media_ref(str(item.get("fileId")))
-                for item in tree.subtree_items(directory_id)
-                if item.get("fileId") and item.get("resType") != 2 and _is_video(item)
+                for item in tree.descendant_files(directory_id)
+                if item.get("fileId") and _is_video(item)
             )
         except GuangyapanError as exc:
             self._log_failure("scan_media_refs", exc, directory_id)
@@ -1980,19 +2058,9 @@ class GuangyapanStorageProvider:
             return {}
 
     def _directory_items(self, parent_id: str) -> list[JsonObject]:
-        items: list[JsonObject] = []
-        page = 0
-        while True:
-            batch, total = self._client.list_files(
-                parent_id=parent_id,
-                page=page,
-                page_size=1000,
-            )
-            items.extend(batch)
-            consumed = page * 1000 + len(batch)
-            if not batch or consumed >= total:
-                return items
-            page += 1
+        return list(
+            self._client.all_entries(parent_id=parent_id, page_size=MAX_LIST_PAGE_SIZE)
+        )
 
     @staticmethod
     def _receipt_file_id(receipt: JsonObject, *, operation: str) -> str:

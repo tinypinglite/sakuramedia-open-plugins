@@ -762,3 +762,157 @@ def test_list_tasks_ignores_zero_byte_non_video_files(tmp_path: Path) -> None:
     client.tasks = [{"taskId": "task-2", "fileName": "FC2-2709112", "status": 2}]
 
     assert provider.list_tasks()[0].state == "completed"
+
+
+def test_list_tasks_checks_dirs_recursively_without_full_snapshot(tmp_path: Path) -> None:
+    seen_parents: list[str] = []
+
+    class NoWildcardClient(FakeClient):
+        def list_files(self, *, parent_id: str = "", page: int = 0, page_size: int = 100, **_kwargs):
+            seen_parents.append(parent_id)
+            assert parent_id != "*"
+            return super().list_files(parent_id=parent_id, page=page, page_size=page_size)
+
+    client = NoWildcardClient()
+    client.bt_res_info = {"infoHash": HASH_A, "fileName": "movie.mp4", "fileSize": 9}
+    provider = _provider(tmp_path, client)
+    provider.submit(
+        submission=DownloadSubmission(
+            source_uri=f"magnet:?xt=urn:btih:{HASH_A}", display_name="A-1"
+        )
+    )
+    root_id = client.created_tasks[0]["parent_id"]
+    for i in range(105):
+        client.add_file(root_id, name=f"ad-{i}.txt", size=0)
+    sub = client.create_dir("sub", root_id)
+    client.add_file(sub["fileId"], name="movie.mp4", size=9)
+    client.tasks = [{"taskId": "task-2", "fileName": "A-1", "status": 2}]
+
+    tasks = provider.list_tasks()
+    assert tasks[0].state == "completed"
+    assert "*" not in seen_parents
+    assert root_id in seen_parents and sub["fileId"] in seen_parents
+
+
+def test_list_tasks_persists_ready_verified_and_drains_without_reverting(tmp_path: Path) -> None:
+    offline_module._READY_CHECK_CURSORS.clear()  # noqa: SLF001
+    queried_dirs: list[str] = []
+
+    class TrackingClient(FakeClient):
+        def list_files(self, *, parent_id: str = "", page: int = 0, page_size: int = 100, **_kwargs):
+            queried_dirs.append(parent_id)
+            return super().list_files(parent_id=parent_id, page=page, page_size=page_size)
+
+    client = TrackingClient()
+    provider = _provider(tmp_path, client)
+    for index in range(35):
+        info_hash = f"{index:040x}"
+        task_id = f"task-{index}"
+        directory_id = f"dir-{index:02d}"
+        provider._journal.put(  # noqa: SLF001 - test seeds the provider ledger directly
+            info_hash,
+            {"task_id": task_id, "dir_id": directory_id, "dir_name": f"d-{index}"},
+        )
+        client.add_file(directory_id, name=f"m-{index}.mp4", size=100)
+        client.tasks.append({"taskId": task_id, "fileName": f"d-{index}", "status": 2})
+
+    first_round = provider.list_tasks()
+    assert len(set(queried_dirs)) == 30
+    assert sum(1 for task in first_round if task.state == "completed") == 30
+
+    # 模拟已就绪目录随后被移空，第二轮仍应保持 completed 且只查剩余 5 个未验证目录
+    for verified_dir in set(queried_dirs):
+        client.tree[verified_dir] = []
+    queried_dirs.clear()
+    second_round = provider.list_tasks()
+    assert len(set(queried_dirs)) == 5
+    assert sum(1 for task in second_round if task.state == "completed") == 35
+
+    # 第三轮全部已持久化 ready_verified，零 API 查目录且全部保持 completed
+    queried_dirs.clear()
+    third_round = provider.list_tasks()
+    assert queried_dirs == []
+    assert sum(1 for task in third_round if task.state == "completed") == 35
+
+
+def test_list_tasks_rotates_unready_dirs_deterministically_without_starvation(
+    tmp_path: Path,
+) -> None:
+    offline_module._READY_CHECK_CURSORS.clear()  # noqa: SLF001
+    queried_dirs: list[str] = []
+
+    class TrackingClient(FakeClient):
+        def list_files(self, *, parent_id: str = "", page: int = 0, page_size: int = 100, **_kwargs):
+            queried_dirs.append(parent_id)
+            return super().list_files(parent_id=parent_id, page=page, page_size=page_size)
+
+    client = TrackingClient()
+    provider = _provider(tmp_path, client)
+    for index in range(35):
+        info_hash = f"{index:040x}"
+        task_id = f"task-{index}"
+        directory_id = f"dir-{index:02d}"
+        provider._journal.put(  # noqa: SLF001
+            info_hash,
+            {"task_id": task_id, "dir_id": directory_id, "dir_name": f"d-{index}"},
+        )
+        client.tasks.append({"taskId": task_id, "fileName": f"d-{index}", "status": 2})
+
+    provider.list_tasks()
+    first_checked = set(queried_dirs)
+    assert len(first_checked) == 30
+
+    queried_dirs.clear()
+    provider.list_tasks()
+    second_checked = set(queried_dirs)
+    assert len(second_checked) == 30
+    assert len(first_checked | second_checked) == 35
+
+
+def test_list_tasks_isolates_dir_error_early_exits_zero_video_and_caps_dir_requests(
+    tmp_path: Path,
+) -> None:
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRequestError
+
+    queried: list[str] = []
+
+    class FaultyDirClient(FakeClient):
+        def list_files(self, *, parent_id: str = "", page: int = 0, page_size: int = 100, **_kwargs):
+            queried.append(parent_id)
+            if parent_id == "dir-bad":
+                raise GuangyapanRequestError("transient error")
+            return super().list_files(parent_id=parent_id, page=page, page_size=page_size)
+
+    client = FaultyDirClient()
+    provider = _provider(tmp_path, client)
+    # 1) 单目录报错不影响同轮其他已完成任务
+    provider._journal.put(HASH_A, {"task_id": "t-bad", "dir_id": "dir-bad", "dir_name": "bad"})  # noqa: SLF001
+    provider._journal.put(HASH_B, {"task_id": "t-ok", "dir_id": "dir-ok", "dir_name": "ok"})  # noqa: SLF001
+    client.add_file("dir-ok", name="ok.mp4", size=99)
+    # 2) 首页出现 0 字节视频后立即早停，不继续深挖子目录
+    provider._journal.put(HASH_C, {"task_id": "t-zero", "dir_id": "dir-zero", "dir_name": "zero"})  # noqa: SLF001
+    sub = client.create_dir("nested", "dir-zero")
+    client.add_file("dir-zero", name="pending.mp4", size=0)
+    client.add_file(sub["fileId"], name="other.mp4", size=100)
+    # 3) 超单目录请求上限（55 层目录 > 50）安全延后，不超过 50 次请求
+    deep_hash = "d" * 40
+    provider._journal.put(deep_hash, {"task_id": "t-deep", "dir_id": "dir-deep-0", "dir_name": "deep"})  # noqa: SLF001
+    for level in range(55):
+        client.tree[f"dir-deep-{level}"] = [
+            {"fileId": f"dir-deep-{level + 1}", "fileName": f"s{level}", "resType": 2}
+        ]
+
+    client.tasks = [
+        {"taskId": "t-bad", "fileName": "bad", "status": 2},
+        {"taskId": "t-ok", "fileName": "ok", "status": 2},
+        {"taskId": "t-zero", "fileName": "zero", "status": 2},
+        {"taskId": "t-deep", "fileName": "deep", "status": 2},
+    ]
+
+    by_id = {task.remote_id: task for task in provider.list_tasks()}
+    assert by_id[HASH_A].state == "downloading"
+    assert by_id[HASH_B].state == "completed"
+    assert by_id[HASH_C].state == "downloading"
+    assert sub["fileId"] not in queried
+    assert by_id[deep_hash].state == "downloading"
+    assert sum(1 for d in queried if d.startswith("dir-deep-")) == 50

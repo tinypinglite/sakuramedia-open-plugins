@@ -56,6 +56,8 @@ INSTANT_UPLOAD_CODE = 156
 UPLOAD_IN_PROGRESS_CODE = 147
 NOT_FOUND_CODES = frozenset({143, 145})
 DELETE_BATCH_LIMIT = 500
+# 2026-12-25 实测：get_file_list（含 parentId="*"、单目录、回收站）单页上限已收紧至 100。
+MAX_LIST_PAGE_SIZE = 100
 # 云添加：链接形态不受支持（实测纯 infoHash / file:// 都会得到它）
 CLOUD_URL_ERROR_CODE = 350
 # 云添加：平台的 BT 网络里找不到这个资源（合成种子/无人做种实测得到它，与协议能力无关）
@@ -97,6 +99,62 @@ def _pacer_for(key: str) -> _Pacer:
             pacer = _Pacer()
             _PACERS[key] = pacer
         return pacer
+
+
+class ListPageLimitError(Exception):
+    """内部控制异常：目录分页达到调用方预设的请求页数上限。"""
+
+
+def iter_list_pages(
+    client: Any,
+    *,
+    parent_id: str = "",
+    page_size: int = MAX_LIST_PAGE_SIZE,
+    dir_type: int | None = None,
+    label: str = "目录列表",
+    max_pages: int | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """按光鸭实际单页上限分页遍历列表；未达 total 时短页会先校验再产出，杜绝静默漏数。"""
+    if page_size < 1:
+        raise ValueError("page_size must be positive")
+    effective_page_size = min(page_size, MAX_LIST_PAGE_SIZE)
+    page = 0
+    consumed = 0
+    pages = 0
+    while True:
+        if max_pages is not None and pages >= max_pages:
+            raise ListPageLimitError
+        pages += 1
+        list_kwargs: dict[str, Any] = {
+            "parent_id": parent_id,
+            "page": page,
+            "page_size": effective_page_size,
+        }
+        if dir_type is not None:
+            list_kwargs["dir_type"] = dir_type
+        items, total = client.list_files(**list_kwargs)
+        prev_consumed = consumed
+        consumed += len(items)
+        target_total = int(total or 0)
+        if not items:
+            if consumed < target_total:
+                raise GuangyapanRequestError(f"光鸭{label}分页不完整")
+            return
+        if consumed >= target_total:
+            yield items
+            return
+        if len(items) < effective_page_size:
+            if target_total - prev_consumed >= effective_page_size:
+                raise GuangyapanRequestError(f"光鸭{label}单页返回数量低于请求上限")
+            # 尾页因并发删除导致 total 略大于实得条数时，多探一页确认确实无后续数据。
+            probe_kwargs = dict(list_kwargs, page=page + 1)
+            next_items, _next_total = client.list_files(**probe_kwargs)
+            if next_items:
+                raise GuangyapanRequestError(f"光鸭{label}单页返回数量低于请求上限")
+            yield items
+            return
+        yield items
+        page += 1
 
 
 def is_success(body: Any) -> bool:
@@ -327,16 +385,12 @@ class GuangyapanClient:
         info = data.get("fileInfo")
         return info if isinstance(info, dict) else {}
 
-    def all_entries(self, *, parent_id: str = "", page_size: int = 1000) -> Iterator[dict[str, Any]]:
+    def all_entries(
+        self, *, parent_id: str = "", page_size: int = MAX_LIST_PAGE_SIZE
+    ) -> Iterator[dict[str, Any]]:
         """分页遍历一个目录（或全库：parent_id="*"）。"""
-        page = 0
-        while True:
-            items, total = self.list_files(parent_id=parent_id, page=page, page_size=page_size)
-            for item in items:
-                yield item
-            page += 1
-            if len(items) < page_size or page * page_size >= total:
-                return
+        for items in iter_list_pages(self, parent_id=parent_id, page_size=page_size):
+            yield from items
 
     def resolve_path(self, path: str) -> str:
         """把 `/a/b` 这样的绝对路径逐级解析成 fileId；不存在返回空串。"""
@@ -344,7 +398,7 @@ class GuangyapanClient:
         parent_id = ""
         for part in parts:
             found = ""
-            for item in self.all_entries(parent_id=parent_id, page_size=1000):
+            for item in self.all_entries(parent_id=parent_id, page_size=MAX_LIST_PAGE_SIZE):
                 if item.get("resType") == 2 and item.get("fileName") == part:
                     found = str(item.get("fileId") or "")
                     break

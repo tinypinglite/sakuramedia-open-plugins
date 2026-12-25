@@ -10,8 +10,9 @@ from typing import Any
 from loguru import logger
 
 from .exceptions import GuangyapanRequestError
+from .guangya import MAX_LIST_PAGE_SIZE
 
-LIBRARY_SNAPSHOT_PAGE_SIZE = 1000
+LIBRARY_SNAPSHOT_PAGE_SIZE = MAX_LIST_PAGE_SIZE
 # 实测光鸭 get_file_list：orderBy=0 为文件名、2 为 ctime、3 为 utime。
 # 按 ctime 升序（sortType=0）可让新建条目追加在尾页，移动/改名也不改变位置，
 # 避免并发新增插入列表中部导致分页边界重复。
@@ -44,12 +45,15 @@ def _parent_id(item: dict[str, Any]) -> str:
 
 
 def _ancestor_ids(item: dict[str, Any]) -> tuple[str, ...] | None:
-    """返回服务端提供的 fullParentIds 祖先链；字段缺失或不一致时返回 None 退回逐级校验。"""
+    """返回服务端提供的 fullParentIds 祖先链；根下条目返回空元组，非根但缺失时返回 None。"""
     raw = item.get("fullParentIds")
+    parent_id = item.get("parentId")
+    has_parent = isinstance(parent_id, str) and bool(parent_id)
     if not isinstance(raw, str):
-        return None
+        # 光鸭 protobuf JSON 会省略顶层条目的空 parentId / fullParentIds，视为根目录条目。
+        return None if has_parent else ()
     parts = tuple(part for part in raw.split("/") if part)
-    if not parts and item.get("parentId"):
+    if not parts and has_parent:
         return None
     return parts
 
@@ -133,6 +137,22 @@ class LibraryTree:
             if relative is not None:
                 yield item, relative
 
+    def descendant_files(self, root_id: str) -> tuple[dict[str, Any], ...]:
+        """仅基于 fullParentIds 返回 root_id 子树内的文件，供 res_type=1 快照使用。"""
+        result: list[dict[str, Any]] = []
+        for item in self.items:
+            if item.get("resType") == 2:
+                continue
+            if not root_id:
+                result.append(item)
+                continue
+            ancestors = self._ancestors.get(_entry_id(item))
+            if ancestors is None:
+                raise _SnapshotDriftError("光鸭文件列表缺少 fullParentIds")
+            if root_id in ancestors:
+                result.append(item)
+        return tuple(result)
+
     def subtree_items(self, root_id: str) -> tuple[dict[str, Any], ...]:
         return tuple(item for item, _relative in self.subtree(root_id))
 
@@ -198,18 +218,23 @@ def _load_library_tree_once(
     client: Any,
     *,
     progress_callback: Callable[[int, int], None] | None = None,
+    res_type: int | None = None,
 ) -> LibraryTree:
     items: list[dict[str, Any]] = []
     page = 0
+    consumed = 0
     seen: set[str] = set()
     while True:
-        batch, total = client.list_files(
-            parent_id="*",
-            page=page,
-            page_size=LIBRARY_SNAPSHOT_PAGE_SIZE,
-            order_by=LIBRARY_SNAPSHOT_ORDER_BY,
-            sort_type=LIBRARY_SNAPSHOT_SORT_TYPE,
-        )
+        list_kwargs: dict[str, Any] = {
+            "parent_id": "*",
+            "page": page,
+            "page_size": LIBRARY_SNAPSHOT_PAGE_SIZE,
+            "order_by": LIBRARY_SNAPSHOT_ORDER_BY,
+            "sort_type": LIBRARY_SNAPSHOT_SORT_TYPE,
+        }
+        if res_type is not None:
+            list_kwargs["res_type"] = res_type
+        batch, total = client.list_files(**list_kwargs)
         if not isinstance(batch, list) or any(
             not isinstance(item, dict) for item in batch
         ):
@@ -220,15 +245,22 @@ def _load_library_tree_once(
                 raise _SnapshotDriftError("光鸭全库列表分页结果重复")
             seen.add(file_id)
             items.append(item)
-        consumed = page * LIBRARY_SNAPSHOT_PAGE_SIZE + len(batch)
+        consumed += len(batch)
+        target_total = int(total or 0)
         if progress_callback is not None:
-            progress_callback(consumed, int(total or 0))
+            progress_callback(consumed, target_total)
         if not batch:
-            if consumed < int(total or 0):
+            if consumed < target_total:
                 raise _SnapshotDriftError("光鸭全库列表分页不完整")
             break
-        if consumed >= int(total or 0):
+        if consumed >= target_total:
             break
+        if len(batch) < LIBRARY_SNAPSHOT_PAGE_SIZE:
+            if page == 0 and target_total > LIBRARY_SNAPSHOT_PAGE_SIZE:
+                # 首页即返回少于请求上限且总数更大，说明服务端再次压低了 pageSize 上限，不做漂移重试。
+                raise GuangyapanRequestError("光鸭全库列表单页返回数量低于请求上限")
+            # 尾页或小库受并发删减影响导致 total 略大于实得条数，按瞬态漂移走重试。
+            raise _SnapshotDriftError("光鸭全库列表分页不完整")
         page += 1
     return LibraryTree(tuple(items))
 
@@ -238,15 +270,23 @@ def load_library_tree(
     *,
     progress_callback: Callable[[int, int], None] | None = None,
     validate_root_ids: Sequence[str] = (),
+    res_type: int | None = None,
 ) -> LibraryTree:
     """Load a stable, fully paginated snapshot through parentId="*", retrying on drift."""
     roots = tuple(dict.fromkeys(validate_root_ids))
     for attempt in range(1, LIBRARY_SNAPSHOT_MAX_ATTEMPTS + 1):
         try:
-            tree = _load_library_tree_once(client, progress_callback=progress_callback)
+            tree = _load_library_tree_once(
+                client,
+                progress_callback=progress_callback,
+                res_type=res_type,
+            )
             for root_id in roots:
-                for _item, _relative in tree.subtree(root_id):
-                    pass
+                if res_type == 1:
+                    tree.descendant_files(root_id)
+                else:
+                    for _item, _relative in tree.subtree(root_id):
+                        pass
             return tree
         except _SnapshotDriftError as exc:
             if attempt >= LIBRARY_SNAPSHOT_MAX_ATTEMPTS:

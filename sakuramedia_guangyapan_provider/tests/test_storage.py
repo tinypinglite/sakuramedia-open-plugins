@@ -95,8 +95,16 @@ class FakeClient:
             output.append(item)
         return output[page * page_size : (page + 1) * page_size], len(output)
 
-    def all_entries(self, *, parent_id="", page_size=1000):
-        yield from self.tree.get(parent_id, [])
+    def all_entries(self, *, parent_id="", page_size=100):
+        page = 0
+        consumed = 0
+        while True:
+            items, total = self.list_files(parent_id=parent_id, page=page, page_size=page_size)
+            yield from items
+            consumed += len(items)
+            if not items or consumed >= total:
+                return
+            page += 1
 
     def file_detail(self, file_id):
         for parent_id, items in self.tree.items():
@@ -1718,3 +1726,196 @@ def test_discover_extra_thumbnail_readers_dedups_hosts_and_handles_rate_limit(
     finally:
         for reader in partial_readers:
             reader.close()
+
+
+def test_scan_managed_media_ref_keys_and_media_refs_use_res_type_1_with_root_file(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, int, int, int | None]] = []
+    entries = [
+        # 账号根目录散落文件（无 parentId / fullParentIds），不应触发报错
+        {"fileId": "root-loose", "fileName": "readme.txt", "resType": 1},
+    ] + [
+        {
+            "fileId": f"m-{i}",
+            "fileName": f"m-{i}.mp4",
+            "resType": 1,
+            "parentId": "dir-sub",
+            "fullParentIds": "100/jav/dir-sub/",
+        }
+        for i in range(120)
+    ] + [
+        {
+            "fileId": "other-1",
+            "fileName": "other.mp4",
+            "resType": 1,
+            "parentId": "dl-1",
+            "fullParentIds": "500/dl-1/",
+        }
+    ]
+
+    class FilesOnlyClient(FakeClient):
+        def list_files(self, *, parent_id="", page=0, page_size=100, res_type=None, **_kwargs):
+            calls.append((parent_id, page, page_size, res_type))
+            assert res_type == 1
+            start = page * page_size
+            return entries[start : start + page_size], len(entries)
+
+    provider = GuangyapanStorageProvider(
+        library=LibraryHandle(
+            library_id=10,
+            provider_key="guangyapan",
+            provider_config={"refresh_token": "gy.t", "media_root_id": "100"},
+            account_key="sub",
+        ),
+        data_dir=tmp_path,
+    )
+    provider._client = FilesOnlyClient()
+
+    ref_keys = provider.scan_managed_media_ref_keys()
+    assert ref_keys == {f"m-{i}" for i in range(120)}
+    assert calls == [("*", 0, 100, 1), ("*", 1, 100, 1)]
+
+    calls.clear()
+    media_refs = provider.scan_media_refs(
+        source_ref={"v": 1, "kind": "guangyapan_dir", "file_id": "500"}
+    )
+    assert media_refs == ({"v": 1, "kind": "guangyapan_media", "file_id": "other-1"},)
+    assert calls == [("*", 0, 100, 1), ("*", 1, 100, 1)]
+
+
+def test_scan_import_source_walks_locally_and_falls_back_when_over_budget(
+    tmp_path: Path,
+) -> None:
+    seen_parents: list[str] = []
+
+    class TrackingClient(FakeClient):
+        def list_files(self, *, parent_id="", page=0, page_size=100, **_kwargs):
+            seen_parents.append(parent_id)
+            return super().list_files(parent_id=parent_id, page=page, page_size=page_size)
+
+    client = TrackingClient()
+    provider = GuangyapanStorageProvider(
+        library=LibraryHandle(
+            library_id=10,
+            provider_key="guangyapan",
+            provider_config={"refresh_token": "gy.t", "media_root_id": "100"},
+            account_key="sub",
+        ),
+        data_dir=tmp_path,
+    )
+    provider._client = client
+
+    files = provider.scan_import_source(
+        source_ref={"v": 1, "kind": "guangyapan_dir", "file_id": "1"}
+    )
+    assert [f.relative_path for f in files] == ["A.mp4", "A.srt", "Sub/B.mkv"]
+    assert "*" not in seen_parents
+
+    # 超过 50 次目录请求预算时自动回落全库快照，仍能完整返回文件
+    seen_parents.clear()
+    client.tree = {
+        "big-root": [
+            {"fileId": f"d-{i}", "fileName": f"d-{i}", "resType": 2} for i in range(55)
+        ]
+    }
+    for i in range(55):
+        client.tree[f"d-{i}"] = [
+            {"fileId": f"f-{i}", "fileName": f"v-{i}.mp4", "resType": 1, "fileSize": 100}
+        ]
+    big_files = provider.scan_import_source(
+        source_ref={"v": 1, "kind": "guangyapan_dir", "file_id": "big-root"}
+    )
+    assert len(big_files) == 55
+    assert "*" in seen_parents
+
+
+def test_browse_clamps_limit_to_100_and_recycle_bin_paginates_at_100(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sakuramedia_guangyapan_provider import storage as storage_mod
+    from sakuramedia_guangyapan_provider.exceptions import GuangyapanRequestError
+    from sakuramedia_guangyapan_provider.storage import GuangyapanConnectionOperations
+    from src.plugins.provider_protocol import ConnectionHandle, ProviderOperationError
+
+    browse_calls: list[tuple[int, int]] = []
+    items = [{"fileId": str(i), "fileName": f"d-{i}", "resType": 2} for i in range(250)]
+
+    class PagedClient(FakeClient):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def list_files(self, *, parent_id="", page=0, page_size=100, dir_type=None, **_kwargs):
+            browse_calls.append((page, page_size))
+            source = self.recycle_bin if dir_type == 4 else items
+            start = page * page_size
+            return source[start : start + page_size], len(source)
+
+    client = PagedClient()
+    client.recycle_bin = [{"fileId": f"rb-{i}"} for i in range(250)]
+    provider = GuangyapanStorageProvider(
+        library=LibraryHandle(
+            library_id=10,
+            provider_key="guangyapan",
+            provider_config={"refresh_token": "gy.t", "media_root_id": "100"},
+            account_key="sub",
+        ),
+        data_dir=tmp_path,
+    )
+    provider._client = client
+
+    page = provider.browse(parent_ref=None, cursor=None, limit=200)
+    assert len(page.entries) == 100
+    assert page.next_cursor == "1"
+    assert browse_calls == [(0, 100)]
+
+    # ConnectionOperations.browse 同样钳制到 100
+    browse_calls.clear()
+    monkeypatch.setattr(storage_mod, "GuangyapanClient", lambda _token: client)
+    ops = GuangyapanConnectionOperations(
+        connection=ConnectionHandle(
+            connection_id=1,
+            provider_key="guangyapan",
+            connection_config={"refresh_token": "gy.t"},
+            account_key="sub",
+        )
+    )
+    conn_page = ops.browse(parent_ref=None, cursor=None, limit=200)
+    assert len(conn_page.entries) == 100
+    assert conn_page.next_cursor == "1"
+    assert browse_calls == [(0, 100)]
+
+    assert provider._file_in_recycle_bin("rb-249") is True  # noqa: SLF001
+    assert provider._file_in_recycle_bin("rb-missing") is False  # noqa: SLF001
+
+    class ShortClient(FakeClient):
+        def list_files(self, *, dir_type=None, **_kwargs):
+            return [{"fileId": "rb-0", "fileName": "d-0", "resType": 2}], 120
+
+    short_provider = GuangyapanStorageProvider(
+        library=LibraryHandle(
+            library_id=10,
+            provider_key="guangyapan",
+            provider_config={"refresh_token": "gy.t", "media_root_id": "100"},
+            account_key="sub",
+        ),
+        data_dir=tmp_path,
+    )
+    short_provider._client = ShortClient()
+    with pytest.raises(GuangyapanRequestError, match="低于请求上限"):
+        short_provider._file_in_recycle_bin("rb-99")  # noqa: SLF001
+    with pytest.raises(ProviderOperationError):
+        short_provider.browse(parent_ref=None, cursor=None, limit=100)
+
+    # 小目录并发删减（total=16 但只返回 15）不应误报 browse 错误
+    class SmallDriftClient(FakeClient):
+        def list_files(self, **_kwargs):
+            return [{"fileId": str(i), "fileName": f"d-{i}", "resType": 2} for i in range(15)], 16
+
+    short_provider._client = SmallDriftClient()
+    small_page = short_provider.browse(parent_ref=None, cursor=None, limit=100)
+    assert len(small_page.entries) == 15
+    assert small_page.next_cursor is None

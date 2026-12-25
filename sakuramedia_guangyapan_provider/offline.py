@@ -20,6 +20,8 @@ import base64
 import binascii
 import hashlib
 import re
+import threading
+from bisect import bisect_right
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -54,9 +56,13 @@ from .exceptions import (
     GuangyapanSpaceFullError,
     safe_error_message,
 )
-from .guangya import GuangyapanClient
+from .guangya import (
+    MAX_LIST_PAGE_SIZE,
+    GuangyapanClient,
+    ListPageLimitError,
+    iter_list_pages,
+)
 from .journal import OperationJournal
-from .library_tree import LibraryTree, load_library_tree
 
 PROVIDER_KEY = "guangyapan"
 DOWNLOAD_REF_VERSION = 1
@@ -65,6 +71,10 @@ DOWNLOAD_SOURCE_KIND = "guangyapan_dir"
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
 MAX_HTTP_REDIRECTS = 5
 _MAX_DIR_NAME_LENGTH = 120
+_MAX_READY_CHECKS_PER_SYNC = 30
+_MAX_READY_CHECK_REQUESTS_PER_DIR = 50
+_READY_CHECK_CURSORS: dict[int, str] = {}
+_READY_CHECK_CURSORS_LOCK = threading.Lock()
 
 _BTIH_RE = re.compile(r"urn:btih:([A-Za-z0-9]+)", re.IGNORECASE)
 _UNSAFE_NAME_CHARS = re.compile(r'[\\/:*?"<>|]')
@@ -269,6 +279,28 @@ def _safe_dir_name(value: object) -> str:
         if base:
             return f"{base}-{suffix}"
     return cleaned[:_MAX_DIR_NAME_LENGTH].rstrip(" .")
+
+
+def _task_status(item: JsonObject) -> int:
+    try:
+        return int(item.get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _select_ready_check_dirs(library_id: int, dir_ids: list[str]) -> list[str]:
+    """每轮按 dir_id 顺序游标轮转截取最多 _MAX_READY_CHECKS_PER_SYNC 个未就绪目录。"""
+    if len(dir_ids) <= _MAX_READY_CHECKS_PER_SYNC:
+        with _READY_CHECK_CURSORS_LOCK:
+            _READY_CHECK_CURSORS.pop(library_id, None)
+        return dir_ids
+    with _READY_CHECK_CURSORS_LOCK:
+        last_dir_id = _READY_CHECK_CURSORS.get(library_id, "")
+        start = bisect_right(dir_ids, last_dir_id) % len(dir_ids)
+        doubled = dir_ids + dir_ids
+        selected = doubled[start : start + _MAX_READY_CHECKS_PER_SYNC]
+        _READY_CHECK_CURSORS[library_id] = selected[-1]
+    return selected
 
 
 def _list_child_dir_ids(client: GuangyapanClient, parent_id: str) -> set[str]:
@@ -692,19 +724,64 @@ class GuangyapanOfflineDownloadProvider:
                         # 用户在光鸭 App 里自己加的云添加任务，不归我们管
                         continue
                     matched.append((entry[0], entry[1], item))
-                completed_dir_ids = tuple(
-                    str(record.get("dir_id"))
-                    for _key, record, item in matched
-                    if int(item.get("status") or 0) == 2
-                    and isinstance(record.get("dir_id"), str)
-                    and record.get("dir_id")
+                unverified_dir_ids = sorted(
+                    {
+                        str(record.get("dir_id"))
+                        for _key, record, item in matched
+                        if _task_status(item) in {2, 5}
+                        and not bool(record.get("ready_verified"))
+                        and isinstance(record.get("dir_id"), str)
+                        and record.get("dir_id")
+                    }
                 )
-                tree: LibraryTree | None = None
-                if completed_dir_ids:
-                    tree = load_library_tree(client, validate_root_ids=completed_dir_ids)
+                ready_check_dir_ids = _select_ready_check_dirs(
+                    self.library.library_id, unverified_dir_ids
+                )
+                if len(unverified_dir_ids) > len(ready_check_dir_ids):
+                    logger.info(
+                        "光鸭未验证完成任务目录超过单轮检查上限，本轮分批检查 library_id={} checked={}/{}",
+                        self.library.library_id,
+                        len(ready_check_dir_ids),
+                        len(unverified_dir_ids),
+                    )
+                ready_by_dir: dict[str, bool] = {}
+                for directory_id in ready_check_dir_ids:
+                    try:
+                        ready_by_dir[directory_id] = self._landed_ready(
+                            client,
+                            directory_id,
+                            library_id=self.library.library_id,
+                        )
+                    except (GuangyapanAuthError, GuangyapanRateLimitError):
+                        raise
+                    except GuangyapanError as exc:
+                        logger.warning(
+                            "光鸭下载目录就绪检查失败，本轮延后 library_id={} dir_id={} error_type={} reason={}",
+                            self.library.library_id,
+                            directory_id,
+                            type(exc).__name__,
+                            safe_error_message(exc),
+                        )
+                        ready_by_dir[directory_id] = False
+                verified_dirs = {
+                    directory_id
+                    for directory_id, is_ready in ready_by_dir.items()
+                    if is_ready
+                }
+                updated_matched: list[tuple[str, JsonObject, JsonObject]] = []
+                for key, record, item in matched:
+                    directory_id = record.get("dir_id")
+                    if (
+                        isinstance(directory_id, str)
+                        and directory_id in verified_dirs
+                        and not bool(record.get("ready_verified"))
+                    ):
+                        record = {**record, "ready_verified": True}
+                        self._journal.put(key, record)
+                    updated_matched.append((key, record, item))
                 return tuple(
-                    self._remote_task(client, key, record, item, tree=tree)
-                    for key, record, item in matched
+                    self._remote_task(key, record, item, ready_by_dir=ready_by_dir)
+                    for key, record, item in updated_matched
                 )
         except GuangyapanError as exc:
             logger.warning(
@@ -717,29 +794,30 @@ class GuangyapanOfflineDownloadProvider:
 
     def _remote_task(
         self,
-        client: GuangyapanClient,
         journal_key: str,
         record: JsonObject,
         item: JsonObject,
         *,
-        tree: LibraryTree | None,
+        ready_by_dir: dict[str, bool],
     ) -> RemoteDownloadTask:
-        try:
-            status = int(item.get("status") or 0)
-        except (TypeError, ValueError):
-            status = 0
-        state = _STATUS_TO_STATE.get(status, "failed")
+        state = _STATUS_TO_STATE.get(_task_status(item), "failed")
         completed_ref: JsonObject | None = None
         if state == "completed":
-            completed_ref = self._completed_ref(client, record, tree=tree)
+            completed_ref = self._completed_ref(record, ready_by_dir=ready_by_dir)
             if completed_ref is None:
                 # 落盘后 30–60 秒内读会 0 字节：先按进行中上报，下一轮再转完成，
                 # 否则宿主会立刻导入一个 0 字节文件（endpoints.md §0.3）。
-                logger.info(
-                    "光鸭下载任务已到终态但产物未就绪，延后上报完成 library_id={} key={}",
-                    self.library.library_id,
-                    journal_key,
-                )
+                directory_id = record.get("dir_id")
+                if (
+                    not isinstance(directory_id, str)
+                    or not directory_id
+                    or directory_id in ready_by_dir
+                ):
+                    logger.info(
+                        "光鸭下载任务已到终态但产物未就绪，延后上报完成 library_id={} key={}",
+                        self.library.library_id,
+                        journal_key,
+                    )
                 state = "downloading"
         name = str(record.get("dir_name") or item.get("fileName") or journal_key)
         return RemoteDownloadTask(
@@ -752,15 +830,16 @@ class GuangyapanOfflineDownloadProvider:
 
     def _completed_ref(
         self,
-        client: GuangyapanClient,
         record: JsonObject,
         *,
-        tree: LibraryTree | None,
+        ready_by_dir: dict[str, bool],
     ) -> JsonObject | None:
         directory_id = record.get("dir_id")
         if not isinstance(directory_id, str) or not directory_id:
             return None
-        if not self._landed_ready(client, directory_id, tree=tree):
+        if not bool(record.get("ready_verified")) and not ready_by_dir.get(
+            directory_id, False
+        ):
             return None
         return {
             "v": DOWNLOAD_REF_VERSION,
@@ -774,21 +853,66 @@ class GuangyapanOfflineDownloadProvider:
         client: GuangyapanClient,
         directory_id: str,
         *,
-        tree: LibraryTree | None,
+        library_id: int,
     ) -> bool:
-        snapshot = tree or load_library_tree(client, validate_root_ids=(directory_id,))
-        files = [
-            item
-            for item in snapshot.subtree_items(directory_id)
-            if item.get("resType") != 2
-        ]
-        if not files:
-            return False
-        # 种子常夹带 0 字节广告 .txt/.url，只要目录内视频文件全部非 0 字节即可判定就绪。
-        videos = [item for item in files if _is_video_entry(item)]
-        if videos:
-            return all(int(item.get("fileSize") or 0) > 0 for item in videos)
-        return any(int(item.get("fileSize") or 0) > 0 for item in files)
+        has_video = False
+        has_non_zero_file = False
+        stack = [directory_id]
+        visited: set[str] = set()
+        requests = 0
+        while stack:
+            current_dir_id = stack.pop()
+            if current_dir_id in visited:
+                continue
+            visited.add(current_dir_id)
+            remaining = _MAX_READY_CHECK_REQUESTS_PER_DIR - requests
+            if remaining <= 0:
+                logger.warning(
+                    "光鸭下载目录就绪检查超过单目录请求上限，延后上报 library_id={} dir_id={} limit={}",
+                    library_id,
+                    directory_id,
+                    _MAX_READY_CHECK_REQUESTS_PER_DIR,
+                )
+                return False
+            requests += 1
+            try:
+                for page_index, batch in enumerate(
+                    iter_list_pages(
+                        client,
+                        parent_id=current_dir_id,
+                        page_size=MAX_LIST_PAGE_SIZE,
+                        max_pages=remaining,
+                    )
+                ):
+                    if page_index > 0:
+                        requests += 1
+                    for item in batch:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("resType") == 2:
+                            child_id = str(item.get("fileId") or "").strip()
+                            if child_id and child_id not in visited:
+                                stack.append(child_id)
+                            continue
+                        size = int(item.get("fileSize") or 0)
+                        if _is_video_entry(item):
+                            # 种子常夹带 0 字节广告 .txt/.url，只要任一视频仍为 0 字节即立刻判未就绪。
+                            if size <= 0:
+                                return False
+                            has_video = True
+                        elif size > 0:
+                            has_non_zero_file = True
+            except ListPageLimitError:
+                logger.warning(
+                    "光鸭下载目录就绪检查超过单目录请求上限，延后上报 library_id={} dir_id={} limit={}",
+                    library_id,
+                    directory_id,
+                    _MAX_READY_CHECK_REQUESTS_PER_DIR,
+                )
+                return False
+            except GuangyapanNotFoundError:
+                return False
+        return has_video or has_non_zero_file
 
     def _task_of(
         self,
