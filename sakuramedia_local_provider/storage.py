@@ -502,6 +502,66 @@ class LocalStorageProvider(TranslatedErrors):
         except OSError as exc:
             raise self._error(op, "unavailable", "storage.error.browse_failed", retryable=True) from exc
 
+    @staticmethod
+    def _is_skipped_scan_entry(path: Path) -> bool:
+        return (
+            path.name in _SKIPPED_SYSTEM_DIR_NAMES
+            or path.name.startswith(".Trash")
+            or (path.parent == Path("/") and path.name in _SKIPPED_ROOT_PSEUDO_DIRS)
+        )
+
+    @staticmethod
+    def _build_external_scan_entry(
+        path: Path,
+        st: os.stat_result,
+        *,
+        root: Path,
+        root_str: str,
+        image_only: bool = False,
+    ) -> ExternalScanEntry | None:
+        kind = _classify_scan_kind(path.name)
+        if kind == "other" or (image_only and kind != "image"):
+            return None
+        rel = posix_relative(path, root)
+        return ExternalScanEntry(
+            source_ref=external_entry_ref(root_str, rel),
+            relative_path=rel,
+            name=path.name,
+            kind=kind,
+            size_bytes=st.st_size,
+            modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
+            external_file_id=f"{st.st_dev}:{st.st_ino}",
+        )
+
+    def _resolve_external_ref_target(
+        self,
+        ref: JsonObject,
+        *,
+        allowed_kinds: set[str],
+        operation: str,
+    ) -> tuple[Path, Path, str]:
+        if (
+            not isinstance(ref, dict)
+            or ref.get("version") != LOCAL_REF_VERSION
+            or ref.get("kind") not in allowed_kinds
+        ):
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        raw_root = ref.get("root_path")
+        raw_rel = ref.get("relative_path")
+        if not isinstance(raw_root, str) or not isinstance(raw_rel, str):
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        try:
+            root = normalize_root_path(raw_root)
+            if self.allowed_root is not None:
+                root.relative_to(self.allowed_root)
+            parts = relative_parts(raw_rel)
+            rel = "/".join(parts)
+            target = root.joinpath(*parts)
+            ensure_under(target, root)
+        except (ValueError, OSError) as exc:
+            raise self._error(operation, "source_not_found", "storage.error.invalid_source") from exc
+        return target, root, rel
+
     def scan_external_root(
         self,
         *,
@@ -523,11 +583,7 @@ class LocalStorageProvider(TranslatedErrors):
         scanned = 0
         while stack:
             current = stack.pop()
-            if (
-                current.name in _SKIPPED_SYSTEM_DIR_NAMES
-                or current.name.startswith(".Trash")
-                or (current.parent == Path("/") and current.name in _SKIPPED_ROOT_PSEUDO_DIRS)
-            ):
+            if self._is_skipped_scan_entry(current):
                 continue
             try:
                 st = current.stat(follow_symlinks=False)
@@ -540,24 +596,78 @@ class LocalStorageProvider(TranslatedErrors):
                 except OSError as exc:
                     _log_skipped_entry(op, current, posix_relative(current, root), exc)
             elif stat.S_ISREG(st.st_mode):
-                kind = _classify_scan_kind(current.name)
-                if kind == "other":
-                    continue
-                rel = posix_relative(current, root)
-                scanned += 1
-                results.append(
-                    ExternalScanEntry(
-                        source_ref=external_entry_ref(root_str, rel),
-                        relative_path=rel,
-                        name=current.name,
-                        kind=kind,
-                        size_bytes=st.st_size,
-                        modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-                        external_file_id=f"{st.st_dev}:{st.st_ino}",
-                    )
+                entry = self._build_external_scan_entry(
+                    current, st, root=root, root_str=root_str
                 )
+                if entry is None:
+                    continue
+                scanned += 1
+                results.append(entry)
                 if progress_callback is not None and scanned % 200 == 0:
                     progress_callback({"current": scanned, "total": 0, "text": f"已扫描 {scanned} 个本地文件"})
+        results.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
+        return tuple(results)
+
+    def scan_external_media_directory(
+        self, *, media: MediaHandle
+    ) -> tuple[ExternalScanEntry, ...]:
+        """仅单层扫描外部媒体所在父目录及其 extrafanart 子目录，不递归其他子目录。"""
+        op = "scan_external_media_directory"
+        target, root, _rel = self._resolve_external_ref_target(
+            media.storage_ref,
+            allowed_kinds={EXTERNAL_MEDIA_REF_KIND},
+            operation=op,
+        )
+        parent_dir = target.parent
+        try:
+            if parent_dir != root:
+                ensure_under(parent_dir, root)
+            reject_symlink_components(parent_dir)
+        except (ValueError, OSError) as exc:
+            raise self._error(op, "source_not_found", "storage.error.invalid_source") from exc
+        if not parent_dir.is_dir():
+            raise self._error(op, "source_not_found", "storage.error.invalid_source")
+
+        root_str = str(root)
+        results: list[ExternalScanEntry] = []
+        try:
+            children = list(parent_dir.iterdir())
+        except OSError as exc:
+            raise self._error(op, "unavailable", "storage.error.browse_failed", retryable=True) from exc
+
+        for child in children:
+            if self._is_skipped_scan_entry(child):
+                continue
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError as exc:
+                _log_skipped_entry(op, child, posix_relative(child, root), exc)
+                continue
+            if stat.S_ISREG(st.st_mode):
+                entry = self._build_external_scan_entry(
+                    child, st, root=root, root_str=root_str
+                )
+                if entry is not None:
+                    results.append(entry)
+            elif stat.S_ISDIR(st.st_mode) and child.name.casefold() == "extrafanart":
+                try:
+                    extra_children = list(child.iterdir())
+                except OSError as exc:
+                    _log_skipped_entry(op, child, posix_relative(child, root), exc)
+                    continue
+                for extra in extra_children:
+                    try:
+                        extra_st = extra.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        _log_skipped_entry(op, extra, posix_relative(extra, root), exc)
+                        continue
+                    if stat.S_ISREG(extra_st.st_mode):
+                        extra_entry = self._build_external_scan_entry(
+                            extra, extra_st, root=root, root_str=root_str, image_only=True
+                        )
+                        if extra_entry is not None:
+                            results.append(extra_entry)
+
         results.sort(key=lambda item: (item.relative_path.casefold(), item.relative_path))
         return tuple(results)
 
@@ -606,24 +716,12 @@ class LocalStorageProvider(TranslatedErrors):
     def _resolve_external_entry_ref(
         self, ref: JsonObject, *, operation: str
     ) -> tuple[Path, str, str, FileIdentity]:
-        if (
-            not isinstance(ref, dict)
-            or ref.get("version") != LOCAL_REF_VERSION
-            or ref.get("kind") not in {EXTERNAL_SIDECAR_REF_KIND, EXTERNAL_MEDIA_REF_KIND}
-        ):
-            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
-        raw_root = ref.get("root_path")
-        raw_rel = ref.get("relative_path")
-        if not isinstance(raw_root, str) or not isinstance(raw_rel, str):
-            raise self._error(operation, "source_not_found", "storage.error.invalid_source")
+        target, root, rel = self._resolve_external_ref_target(
+            ref,
+            allowed_kinds={EXTERNAL_SIDECAR_REF_KIND, EXTERNAL_MEDIA_REF_KIND},
+            operation=operation,
+        )
         try:
-            root = normalize_root_path(raw_root)
-            if self.allowed_root is not None:
-                root.relative_to(self.allowed_root)
-            parts = relative_parts(raw_rel)
-            rel = "/".join(parts)
-            target = root.joinpath(*parts)
-            ensure_under(target, root)
             reject_symlink_components(target)
             identity = FileIdentity.from_path(target)
         except (ValueError, OSError) as exc:

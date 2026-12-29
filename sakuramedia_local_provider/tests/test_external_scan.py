@@ -158,3 +158,69 @@ def test_local_external_media_probe_exception_does_not_crash(tmp_path, monkeypat
     indexed = storage.index_external_media(entry=entries[0], probe_metadata=True)
     assert indexed.storage_ref["kind"] == "external_local_path"
     assert indexed.duration_seconds is None
+
+
+def test_local_scan_external_media_directory_only_scans_parent_and_extrafanart(tmp_path):
+    allowed = tmp_path / "mnt"
+    scan_dir = allowed / "jav"
+    movie_dir = scan_dir / "SSIS-001"
+    extrafanart_dir = movie_dir / "extrafanart"
+    unrelated_subdir = movie_dir / "other_sub"
+    sibling_movie_dir = scan_dir / "SSIS-002"
+    extrafanart_dir.mkdir(parents=True)
+    unrelated_subdir.mkdir(parents=True)
+    sibling_movie_dir.mkdir(parents=True)
+
+    video_file = movie_dir / "SSIS-001.mp4"
+    video_file.write_bytes(b"\x00" * 1024)
+    (movie_dir / "SSIS-001.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n", encoding="utf-8")
+    (movie_dir / "movie.nfo").write_text("<movie><num>SSIS-001</num></movie>", encoding="utf-8")
+    (movie_dir / "fanart.jpg").write_bytes(b"jpg")
+    (movie_dir / "link.srt").symlink_to(movie_dir / "SSIS-001.srt")
+    (extrafanart_dir / "fanart1.jpg").write_bytes(b"extra-jpg")
+    (extrafanart_dir / "ignored.srt").write_text("skip", encoding="utf-8")
+    (unrelated_subdir / "nested.srt").write_text("skip", encoding="utf-8")
+    (sibling_movie_dir / "SSIS-002.mp4").write_bytes(b"\x00" * 1024)
+
+    bundle = LocalMediaProviderBundle(data_dir=tmp_path / "data")
+    prepared_conn = bundle.prepare_connection(
+        submitted_config={"allowed_root_path": str(allowed)}, previous=None
+    )
+    conn = ConnectionHandle(
+        connection_id=1,
+        provider_key="local",
+        connection_config=prepared_conn.connection_config,
+        account_key=None,
+    )
+    library = LibraryHandle(
+        library_id=10,
+        provider_key="local",
+        provider_config=prepared_conn.connection_config,
+        library_mode="external_scan",
+        library_config={},
+        connection=conn,
+    )
+    storage = bundle.build_storage(library=library)
+    root_entries = storage.scan_external_root(root_ref=external_scan_root_ref(str(scan_dir)))
+    video_entry = next(e for e in root_entries if e.relative_path == "SSIS-001/SSIS-001.mp4")
+    indexed = storage.index_external_media(entry=video_entry, probe_metadata=False)
+    media = MediaHandle(
+        media_id=1,
+        library=library,
+        storage_ref=indexed.storage_ref,
+        file_name=video_entry.name,
+        file_size_bytes=video_entry.size_bytes,
+        duration_seconds=0,
+    )
+
+    dir_entries = storage.scan_external_media_directory(media=media)
+    assert {e.relative_path for e in dir_entries} == {
+        "SSIS-001/SSIS-001.mp4",
+        "SSIS-001/SSIS-001.srt",
+        "SSIS-001/movie.nfo",
+        "SSIS-001/fanart.jpg",
+        "SSIS-001/extrafanart/fanart1.jpg",
+    }
+    srt_entry = next(e for e in dir_entries if e.name == "SSIS-001.srt")
+    assert storage.read_sidecar_bytes(source_ref=srt_entry.source_ref, max_bytes=1024).startswith(b"1\n")
+
